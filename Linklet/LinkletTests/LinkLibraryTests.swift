@@ -48,10 +48,10 @@ final class LinkLibraryTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         let model = AppModel(defaults: defaults, discoverTargets: { [] })
         XCTAssertTrue(model.linkLibrary.isEnabled)
-        XCTAssertFalse(model.linkLibrary.separatesSections)
         XCTAssertFalse(model.linkLibrary.showsSidebarSearch)
         let screen = try XCTUnwrap(NSScreen.main)
-        let controller = SidebarWindowController(model: model, reduceMotion: { true }, presentationOptions: { [] })
+        let policy = PanelFullscreenPolicy(library: model.linkLibrary, presentationOptions: { [] }, fullscreenDisplays: { [] })
+        let controller = SidebarWindowController(model: model, reduceMotion: { true }, fullscreenPolicy: policy)
         defer { controller.hide(animated: false) }
         let point = NSPoint(x: screen.frame.minX, y: screen.visibleFrame.midY)
         let now = Date()
@@ -67,95 +67,46 @@ final class LinkLibraryTests: XCTestCase {
         XCTAssertTrue(LinkLibrary(defaults: defaults).isEnabled)
     }
 
-    func testSectionPanelsAndSearchAreOptInWithIndependentPersistedWidths() throws {
-        let suite = "Sidebar18Preferences.\(UUID())"
-        let defaults = UserDefaults(suiteName: suite)!
+    func testLegacySeparatedSidebarOpensUnifiedAndPreservesPreferences() throws {
+        let suite = "UnifiedSidebar.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let library = LinkLibrary(defaults: defaults)
-        XCTAssertFalse(library.separatesSections)
-        XCTAssertFalse(library.showsSidebarSearch)
-        library.setSidebarWidth(310)
-        library.setWidth(190, for: .downloads)
-        library.setWidth(280, for: .bookmarks)
-        library.setWidth(.nan, for: .recent)
-        library.setSeparatesSections(true)
-        library.setShowsSidebarSearch(true)
-        let restored = LinkLibrary(defaults: defaults)
-        XCTAssertTrue(restored.separatesSections)
-        XCTAssertTrue(restored.showsSidebarSearch)
-        XCTAssertEqual(restored.width(for: nil), 310)
-        XCTAssertEqual(restored.width(for: .downloads), 190)
-        XCTAssertEqual(restored.width(for: .bookmarks), 280)
-        XCTAssertEqual(restored.width(for: .recent), 260)
-        restored.setSeparatesSections(false)
-        restored.setShowsSidebarSearch(false)
-        XCTAssertEqual(restored.sidebarWidth, 310)
-        XCTAssertFalse(LinkLibrary(defaults: defaults).separatesSections)
-        XCTAssertFalse(LinkLibrary(defaults: defaults).showsSidebarSearch)
-    }
-
-    func testSeparatedPanelsOpenAtFixedTabsAndSwitchWithTheirOwnWidths() throws {
-        let suite = "Sidebar18Anchors.\(UUID())"
-        let defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "sidebarSeparatesSections")
+        defaults.set(["downloads": 190, "bookmarks": 270], forKey: "sidebarSectionWidths")
+        defaults.set(310, forKey: "sidebarWidth")
+        defaults.set(true, forKey: "sidebarShowsSearch")
+        defaults.set(true, forKey: "sidebarShowsRevealIndicator")
+        defaults.set("sidebar", forKey: "settingsPage")
         let model = AppModel(defaults: defaults, discoverTargets: { [] })
         let library = model.linkLibrary
-        library.setEnabled(true)
-        library.setSeparatesSections(true)
-        library.setWidth(190, for: .downloads)
-        library.setWidth(270, for: .bookmarks)
-        let controller = SidebarWindowController(model: model, reduceMotion: { true })
-        defer { controller.hide(animated: false); library.setEnabled(false) }
-        let screen = try XCTUnwrap(NSScreen.main)
-        let edge = NSPoint(x: screen.frame.minX, y: screen.visibleFrame.midY)
-        let now = Date().addingTimeInterval(10)
-        controller.pollMouse(at: edge, now: now)
-        controller.pollMouse(at: edge, now: now.addingTimeInterval(0.3))
-        XCTAssertEqual(controller.sectionIndicators.count, 4)
-        XCTAssertFalse(controller.isPresented)
-        var frames: [SidebarSection: NSRect] = [:]
-        for (offset, section) in [SidebarSection.downloads, .bookmarks].enumerated() {
-            let tab = try XCTUnwrap(controller.sectionIndicators[section])
-            frames[section] = tab.frame
-            let point = NSPoint(x: tab.frame.midX, y: tab.frame.midY)
-            let time = now.addingTimeInterval(Double(offset + 1))
-            controller.pollMouse(at: point, now: time)
-            controller.pollMouse(at: point, now: time.addingTimeInterval(0.2))
-            XCTAssertTrue(controller.isPresented)
-            XCTAssertEqual(controller.editor.activeSection, section)
-            let frame = try XCTUnwrap(controller.window?.frame)
-            XCTAssertEqual(frame.width, min(library.width(for: section), screen.frame.width / 4), accuracy: 1)
-            XCTAssertTrue(screen.visibleFrame.insetBy(dx: -1, dy: -1).contains(frame))
-            XCTAssertTrue(frame.contains(point), "The selected tab belongs to its panel")
-            XCTAssertEqual(controller.sectionIndicators.count, 4)
-        }
-        for (section, frame) in frames { XCTAssertEqual(controller.sectionIndicators[section]?.frame, frame) }
-        controller.editor.query = "Old section query"
-        controller.showDownloads()
-        XCTAssertEqual(controller.editor.activeSection, .downloads)
-        XCTAssertTrue(controller.editor.query.isEmpty)
-        controller.window?.contentView?.layoutSubtreeIfNeeded()
-        if let view = controller.window?.contentView, let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
-            view.cacheDisplay(in: view.bounds, to: bitmap)
-            try bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "/tmp/linklet-1.8-download-panel.png"))
-        }
-    }
+        library.moveSection(.downloads, before: library.sectionOrder.first)
+        XCTAssertEqual(model.settingsPage, .sidebar)
+        XCTAssertTrue(library.showsSidebarSearch)
+        XCTAssertTrue(library.showsRevealIndicator)
+        XCTAssertEqual(library.sidebarWidth, 310)
 
-    func testSectionPanelFramesFitSmallAndOffsetScreensAroundTheirTabs() {
-        for visible in [NSRect(x: -1440, y: -875, width: 1440, height: 875),
-                        NSRect(x: 0, y: 0, width: 800, height: 400)] {
-            var previousY = CGFloat.infinity
-            for index in 0..<4 {
-                let tab = SidebarWindowController.sectionIndicatorFrame(index: index, visibleFrame: visible)
-                let panel = SidebarWindowController.sectionPanelFrame(index: index, screenFrame: visible,
-                                                                      visibleFrame: visible, preferredWidth: 185)
-                XCTAssertTrue(visible.contains(panel))
-                XCTAssertTrue(panel.contains(NSPoint(x: tab.midX, y: tab.midY)))
-                XCTAssertLessThan(tab.midY, previousY)
-                previousY = tab.midY
-                XCTAssertEqual(panel.width, 185)
-            }
-        }
+        let controller = SidebarWindowController(model: model, reduceMotion: { true })
+        defer { controller.hide(animated: false) }
+        let screen = try XCTUnwrap(NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main)
+        controller.showIndicator(on: screen)
+        _ = try XCTUnwrap(controller.indicatorWindow)
+        controller.editor.query = "previous search"
+        controller.showDownloads()
+        let frame = try XCTUnwrap(controller.window?.frame)
+        XCTAssertTrue(controller.isPresented)
+        XCTAssertNil(controller.indicatorWindow)
+        let expected = SidebarWindowController.panelFrame(screenFrame: screen.frame,
+            visibleFrame: screen.visibleFrame, preferredWidth: 310)
+        XCTAssertEqual(frame.minX, expected.minX, accuracy: 1)
+        XCTAssertEqual(frame.minY, expected.minY, accuracy: 1)
+        XCTAssertEqual(frame.width, expected.width, accuracy: 1)
+        XCTAssertEqual(frame.height, expected.height, accuracy: 1)
+        XCTAssertEqual(library.sectionOrder.first, .downloads)
+        XCTAssertTrue(library.expandedSections.contains(.downloads))
+        XCTAssertEqual(controller.editor.downloadsRequest, 1)
+        XCTAssertTrue(controller.editor.query.isEmpty)
+        library.setShowsSidebarSearch(false)
+        XCTAssertFalse(LinkLibrary(defaults: defaults).showsSidebarSearch)
     }
 
     func testSidebarSearchMatchesEveryWordAcrossNamesAndAddresses() {
@@ -183,7 +134,6 @@ final class LinkLibraryTests: XCTestCase {
         let settings = SearchSettings(defaults: defaults, fetchIcon: { _ in Data() })
         let model = AppModel(defaults: defaults, searchSettings: settings, discoverTargets: { [] })
         let library = model.linkLibrary
-        library.setSeparatesSections(true)
         let needle = try settings.addFavoriteSite(name: "Needle Documentation", address: "https://example.com/reference")
         let other = try settings.addFavoriteSite(name: "Other bookmark", address: "https://example.org")
         let folder = try XCTUnwrap(library.addFolder(name: "Work"))
@@ -195,25 +145,23 @@ final class LinkLibraryTests: XCTestCase {
         }
         let hiddenRecent = try XCTUnwrap(library.recentLinks.first { $0.title == "Hidden search result" })
         let editor = SidebarEditorState()
-        editor.activeSection = .bookmarks
         editor.query = "needle"
-        let view = SidebarView(model: model, dismiss: {}, editor: editor)
+        let view = SidebarView(model: model, dismiss: {}, editor: editor, activateWindow: model.windowRegistry.activate)
         XCTAssertTrue(view.matches(other), "Disabled search must ignore a previous query")
         library.setShowsSidebarSearch(true)
         XCTAssertTrue(view.matches(needle))
         XCTAssertTrue(view.matches(folder), "A match inside a closed folder reveals that folder")
         XCTAssertFalse(view.matches(other))
         XCTAssertFalse(library.expandedFolderIDs.contains(folder.id))
-        editor.activeSection = .recent
         editor.query = "Hidden search result"
         XCTAssertEqual(view.matchingRecentLinks, [hiddenRecent], "Search includes history beyond its initial ten rows")
         XCTAssertEqual(library.recentDisplayLimit, 10)
-        editor.activeSection = .bookmarks
         editor.query = "needle"
         let reveal = SidebarRevealState()
         reveal.progress = 1
         reveal.shoulderProgress = 1
-        let hosting = NSHostingView(rootView: SidebarPanelSurface(model: model, library: library, reveal: reveal, editor: editor, dismiss: {}))
+        let hosting = NSHostingView(rootView: SidebarPanelSurface(model: model, library: library, reveal: reveal,
+            editor: editor, dismiss: {}, activateWindow: model.windowRegistry.activate))
         hosting.sizingOptions = []
         hosting.frame = NSRect(x: 0, y: 0, width: 260, height: 460)
         func textFields(in view: NSView) -> [NSTextField] {
@@ -438,6 +386,7 @@ final class LinkLibraryTests: XCTestCase {
         XCTAssertEqual(library.recentLinks.count, 1)
         for index in 0..<210 { library.recordOpening(URL(string: "https://example.com/\(index)")!) }
         XCTAssertEqual(library.recentLinks.count, 200)
+        library.flushHistory()
         XCTAssertEqual(LinkLibrary(defaults: defaults).recentLinks.count, 200)
         library.setSavesHistory(false)
         XCTAssertNil(defaults.data(forKey: "recentLinks"))
@@ -460,6 +409,7 @@ final class LinkLibraryTests: XCTestCase {
         XCTAssertNil(library.recentLinks.first?.position)
         library.updatePosition(PagePosition(x: 0, y: 720), for: url)
         library.recordClosing(url, title: "Article", position: PagePosition(x: 0, y: 720))
+        library.flushHistory()
         XCTAssertEqual(LinkLibrary(defaults: defaults).recentLinks.first?.position?.y, 720)
         library.clearHistory()
         library.recordClosing(URL(string: "about:blank")!, title: "Not a history page", position: .top,
@@ -479,6 +429,65 @@ final class LinkLibraryTests: XCTestCase {
         XCTAssertNil(defaults.data(forKey: "recentLinks"))
         XCTAssertEqual(library.recentLinks.first?.position?.y, 950)
         XCTAssertTrue(LinkLibrary(defaults: defaults).recentLinks.isEmpty)
+    }
+
+    func testHistoryRedactsStoredAddressesAndUsesTheSameEntryWhenClosing() throws {
+        let suite = "HistoryRedaction.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let original = try XCTUnwrap(URL(string: "https://reader:fixture@example.com/article?section=2&session_id=fixture#note"))
+        let address = "https://example.com/article?section=2#note"
+        let date = Date(timeIntervalSince1970: 1_000)
+        let old = RecentLink(id: UUID(), address: original.absoluteString, title: original.absoluteString,
+                             openedAt: date, position: PagePosition(x: 0, y: 200))
+        defaults.set(true, forKey: "sidebarSavesHistory")
+        defaults.set(try JSONEncoder().encode([old]), forKey: "recentLinks")
+
+        let library = LinkLibrary(defaults: defaults)
+        let migrated = RecentLink(id: old.id, address: address, title: address, openedAt: date, position: old.position)
+        XCTAssertEqual(library.recentLinks, [migrated])
+        let stored = try XCTUnwrap(defaults.data(forKey: "recentLinks"))
+        XCTAssertEqual(try JSONDecoder().decode([RecentLink].self, from: stored), [migrated])
+
+        library.recordVisit(original, title: "Reading", now: date)
+        library.updateTitle("Article", for: original)
+        library.updatePosition(PagePosition(x: 0, y: 400), for: original)
+        XCTAssertEqual(library.recentLinks.first?.title, "Article")
+        XCTAssertEqual(library.recentLinks.first?.position?.y, 400)
+        library.recordClosing(original, title: "Finished reading", position: PagePosition(x: 0, y: 720))
+        library.flushHistory()
+        let reopened = LinkLibrary(defaults: defaults)
+        XCTAssertEqual(reopened.recentLinks.count, 1)
+        XCTAssertEqual(reopened.recentLinks.first?.id, old.id)
+        XCTAssertEqual(reopened.recentLinks.first?.address, address)
+        XCTAssertEqual(reopened.recentLinks.first?.title, "Finished reading")
+        XCTAssertEqual(reopened.recentLinks.first?.position?.y, 720)
+    }
+
+    func testHistoryBatchesUpdatesAndCannotRestoreClearedEntries() async throws {
+        let suite = "HistoryBatch.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let library = LinkLibrary(defaults: defaults)
+        library.setSavesHistory(true)
+        let emptySnapshot = defaults.data(forKey: "recentLinks")
+        let url = try XCTUnwrap(URL(string: "https://example.com/article"))
+        library.recordVisit(url, title: "")
+        library.updateTitle("Article", for: url)
+        library.updatePosition(PagePosition(x: 0, y: 900), for: url)
+        XCTAssertEqual(library.recentLinks.first?.position?.y, 900)
+        XCTAssertEqual(defaults.data(forKey: "recentLinks"), emptySnapshot)
+
+        for _ in 0..<100 {
+            if defaults.data(forKey: "recentLinks") != emptySnapshot { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let saved = LinkLibrary(defaults: defaults).recentLinks
+        XCTAssertEqual(saved, library.recentLinks)
+        library.updateTitle("A late update", for: url)
+        library.clearHistory()
+        try await Task.sleep(for: .milliseconds(650))
+        XCTAssertNil(defaults.data(forKey: "recentLinks"))
     }
 
     func testFoldersReuseFavoritesAndRemovingFolderKeepsBookmarks() throws {
@@ -611,6 +620,54 @@ final class LinkLibraryTests: XCTestCase {
         XCTAssertNil(defaults.data(forKey: "recentLinks"))
     }
 
+    func testPageIconRequestSurvivesAnInFlightRootLookup() async throws {
+        let suite = "PageIconRequest.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let url = URL(string: "https://example.com/bookmark")!
+        let pageIcon = URL(string: "https://example.com/assets/page.svg")!
+        var releaseRoot: CheckedContinuation<Void, Never>?
+        var calls: [[URL]] = []
+        let settings = SearchSettings(defaults: defaults, fetchIcon: { _, pageIcons in
+            calls.append(pageIcons)
+            if pageIcons.isEmpty {
+                await withCheckedContinuation { releaseRoot = $0 }
+                return Data([1])
+            }
+            return Data([2])
+        })
+        let root = Task { await settings.ensureIcon(for: url) }
+        for _ in 0..<100 where releaseRoot == nil { await Task.yield() }
+        let release = try XCTUnwrap(releaseRoot)
+        let page = Task { await settings.ensureIcon(for: url, refresh: true, pageIcons: [pageIcon]) }
+        await Task.yield()
+        release.resume()
+        await root.value
+        await page.value
+        XCTAssertEqual(calls, [[], [pageIcon]])
+        XCTAssertEqual(settings.iconData(for: url), Data([2]))
+    }
+
+    func testIconLookupsLimitConcurrentRequests() async throws {
+        let suite = "IconConcurrency.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var active = 0
+        var peak = 0
+        let settings = SearchSettings(defaults: defaults, fetchIcon: { _ in
+            active += 1
+            peak = max(peak, active)
+            defer { active -= 1 }
+            try await Task.sleep(for: .milliseconds(80))
+            return Data([1])
+        })
+        let urls = (0..<8).map { URL(string: "https://site\($0).example.invalid")! }
+        let requests = urls.map { url in Task { await settings.ensureIcon(for: url) } }
+        for request in requests { await request.value }
+        XCTAssertLessThanOrEqual(peak, 4)
+        XCTAssertTrue(urls.allSatisfy { settings.iconData(for: $0) == Data([1]) })
+    }
+
     func testIconServiceFollowsDeclaredIconsAndDownsamplesWithoutSendingPageURL() async throws {
         let largeIcon = NSImage(size: NSSize(width: 256, height: 256))
         largeIcon.lockFocus()
@@ -734,6 +791,7 @@ final class LinkLibraryTests: XCTestCase {
         let library = LinkLibrary(defaults: defaults)
         library.setEnabled(true); library.setSavesHistory(true)
         library.recordOpening(URL(string: "https://example.com")!)
+        library.flushHistory()
         library.confirmHistoryClear()
         XCTAssertEqual(library.recentLinks.count, 1)
         library.requestHistoryClear()
@@ -746,6 +804,44 @@ final class LinkLibraryTests: XCTestCase {
         XCTAssertFalse(library.isHistoryClearPending)
         XCTAssertTrue(library.recentLinks.isEmpty)
         XCTAssertNil(defaults.data(forKey: "recentLinks"))
+    }
+
+    func testChangingHistoryModeConfirmsBeforeDeletingSavedOrSessionEntries() throws {
+        let suite = "HistoryModeConfirmation.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let library = LinkLibrary(defaults: defaults)
+        let url = try XCTUnwrap(URL(string: "https://example.com/article"))
+        library.setHistoryMode(.saved)
+        library.recordVisit(url, title: "Article")
+        library.flushHistory()
+        let saved = defaults.data(forKey: "recentLinks")
+
+        library.requestHistoryMode(.session)
+        XCTAssertEqual(library.pendingHistoryMode, .session)
+        XCTAssertEqual(library.historyMode, .saved)
+        XCTAssertEqual(defaults.data(forKey: "recentLinks"), saved)
+        library.cancelHistoryModeChange()
+        XCTAssertNil(library.pendingHistoryMode)
+        XCTAssertEqual(library.historyMode, .saved)
+        XCTAssertEqual(defaults.data(forKey: "recentLinks"), saved)
+
+        library.requestHistoryMode(.session)
+        library.confirmHistoryModeChange()
+        XCTAssertNil(library.pendingHistoryMode)
+        XCTAssertEqual(library.historyMode, .session)
+        XCTAssertNil(defaults.data(forKey: "recentLinks"))
+        XCTAssertEqual(library.recentLinks.first?.url, url)
+
+        library.requestHistoryMode(.disabled)
+        XCTAssertEqual(library.pendingHistoryMode, .disabled)
+        XCTAssertEqual(library.recentLinks.first?.url, url)
+        library.confirmHistoryModeChange()
+        XCTAssertEqual(library.historyMode, .disabled)
+        XCTAssertTrue(library.recentLinks.isEmpty)
+        library.requestHistoryMode(.saved)
+        XCTAssertNil(library.pendingHistoryMode)
+        XCTAssertEqual(library.historyMode, .saved)
     }
 
     func testEdgeHoverOpensAtAnyHeightAfterConfiguredDelayOrUsesOptionalIndicator() throws {
@@ -800,7 +896,8 @@ final class LinkLibraryTests: XCTestCase {
         let library = model.linkLibrary
         library.setEnabled(true)
         var options: NSApplication.PresentationOptions = []
-        let controller = SidebarWindowController(model: model, reduceMotion: { true }, presentationOptions: { options })
+        let policy = PanelFullscreenPolicy(library: library, presentationOptions: { options }, fullscreenDisplays: { [] })
+        let controller = SidebarWindowController(model: model, reduceMotion: { true }, fullscreenPolicy: policy)
         defer { controller.hide(animated: false); library.setEnabled(false) }
         XCTAssertFalse(library.hidesInFullScreen, "The new restriction is opt-in")
         library.setHidesInFullScreen(true)
@@ -835,7 +932,61 @@ final class LinkLibraryTests: XCTestCase {
         XCTAssertTrue(controller.isPresented)
     }
 
-    func testEveryCompletedSiteLoadRefreshesSharedIconIncludingReloads() async throws {
+    func testBorderlessFullscreenDetectionUsesForegroundWindowAndPhysicalDisplayBounds() {
+        let primary = CGRect(x: 0, y: 0, width: 1728, height: 1117)
+        let secondary = CGRect(x: -1920, y: -180, width: 1920, height: 1080)
+        let displays: [CGDirectDisplayID: CGRect] = [1: primary, 2: secondary]
+        let foreground: pid_t = 21
+        func window(_ bounds: CGRect, owner: pid_t = foreground, layer: Int = 0, alpha: Double = 1) -> [String: Any] {
+            [kCGWindowBounds as String: bounds.dictionaryRepresentation, kCGWindowOwnerPID as String: owner,
+             kCGWindowLayer as String: layer, kCGWindowAlpha as String: alpha]
+        }
+        let maximized = CGRect(x: primary.minX, y: primary.minY + 24, width: primary.width, height: primary.height - 24)
+        let game = secondary.insetBy(dx: 0.5, dy: 0.5)
+        let candidates = [window(maximized), window(primary, owner: 35), window(primary, layer: -20),
+                          window(primary, alpha: 0), window(game)]
+        XCTAssertEqual(FullscreenWindows.coveredDisplays(processID: foreground, displays: displays, windows: candidates), [2])
+        XCTAssertTrue(FullscreenWindows.coveredDisplays(processID: foreground, displays: displays,
+            windows: Array(candidates.dropLast())).isEmpty)
+    }
+
+    func testSidebarHidesBorderlessFullscreenWindowWithoutNativePresentationFlag() throws {
+        let suite = "SidebarBorderlessFullscreen.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = AppModel(defaults: defaults, discoverTargets: { [] })
+        let library = model.linkLibrary
+        let screen = try XCTUnwrap(NSScreen.main)
+        let display = try XCTUnwrap(FullscreenWindows.displayID(of: screen))
+        var blocked: Set<CGDirectDisplayID> = []
+        let policy = PanelFullscreenPolicy(library: library, presentationOptions: { [] }, fullscreenDisplays: { blocked })
+        let controller = SidebarWindowController(model: model, reduceMotion: { true }, fullscreenPolicy: policy)
+        defer { controller.hide(animated: false); library.setEnabled(false) }
+        library.setEnabled(true)
+        library.setHidesInFullScreen(true)
+        controller.showIndicator(on: screen)
+        XCTAssertTrue(controller.indicatorWindow?.isVisible == true)
+        blocked = [display]
+        controller.refreshFullScreenAvailability()
+        XCTAssertNil(controller.indicatorWindow)
+        let edge = NSPoint(x: screen.frame.minX, y: screen.visibleFrame.midY)
+        let now = Date().addingTimeInterval(4)
+        controller.pollMouse(at: edge, now: now)
+        controller.pollMouse(at: edge, now: now.addingTimeInterval(3))
+        XCTAssertFalse(controller.isPresented)
+        XCTAssertNil(controller.indicatorWindow)
+        controller.pollMouse(at: edge, now: now)
+        controller.pollMouse(at: edge, now: now.addingTimeInterval(3))
+        XCTAssertNil(controller.indicatorWindow)
+
+        blocked = []
+        library.setShowsRevealIndicator(true)
+        controller.pollMouse(at: edge, now: now)
+        controller.pollMouse(at: edge, now: now.addingTimeInterval(3))
+        XCTAssertNotNil(controller.indicatorWindow)
+    }
+
+    func testBookmarkedSitesRefreshTheirSharedIconIncludingReloads() async throws {
         let suite = "NavigationIconRefresh.\(UUID())"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -849,7 +1000,6 @@ final class LinkLibraryTests: XCTestCase {
         })
         let model = AppModel(defaults: defaults, searchSettings: settings, discoverTargets: { [] })
         let url = URL(string: "http://127.0.0.1:\(port)/site")!
-        _ = try settings.addFavoriteSite(name: "Fixture", address: url.absoluteString)
         let session = model.previewSession
         var initialTitles = 0
         session.onPageFinished = { _, _ in initialTitles += 1 }
@@ -860,6 +1010,11 @@ final class LinkLibraryTests: XCTestCase {
         view.navigationDelegate = coordinator
         session.attach(view)
         defer { session.endSession() }
+        for _ in 0..<100 { if initialTitles == 1 { break }; try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertEqual(initialTitles, 1)
+        XCTAssertEqual(requests, 0)
+        _ = try settings.addFavoriteSite(name: "Fixture", address: url.absoluteString)
+        view.reload()
         for _ in 0..<100 { if requests == 1 { break }; try await Task.sleep(for: .milliseconds(50)) }
         XCTAssertEqual(requests, 1)
         view.reload()
@@ -869,6 +1024,44 @@ final class LinkLibraryTests: XCTestCase {
         XCTAssertEqual(settings.favoriteSites.first?.faviconData, Data([2]))
         XCTAssertEqual(settings.iconData(for: url), Data([2]))
         XCTAssertEqual(session.originalURL, url)
+    }
+
+    func testBookmarkLoadsAndRevalidatesTheIconDeclaredOnlyOnItsPage() async throws {
+        let suite = "BookmarkPageIcon.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let firstIcon = Data(#"<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="2048"><rect width="4096" height="2048" fill="red"/></svg>"#.utf8)
+        let newIcon = iconPNG(size: 32, color: .green)
+        let server = try PopupHTTPFixture(iconData: firstIcon, iconOnlyOnBookmarkPage: true)
+        let port = try await server.start()
+        defer { server.stop() }
+        let model = AppModel(defaults: defaults, discoverTargets: { [] })
+        let settings = model.searchSettings
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/bookmark-icon-page"))
+        _ = try settings.addFavoriteSite(name: "Page icon", address: url.absoluteString)
+        await settings.ensureIcon(for: url)
+        XCTAssertNil(settings.iconData(for: url), "The unopened row only has the domain root to work with")
+
+        let session = model.previewSession
+        session.load(url)
+        let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 400, height: 300),
+            configuration: WebPreview.configuration(websiteDataStore: session.websiteDataStore))
+        let coordinator = WebPreview.Coordinator(session: session)
+        view.navigationDelegate = coordinator
+        session.attach(view)
+        defer { session.endSession() }
+        let preparedSVG = try FavoriteSiteIconService.prepare(firstIcon)
+        XCTAssertEqual(preparedSVG.pixelSize, 64)
+        let first = preparedSVG.data
+        for _ in 0..<100 where settings.iconData(for: url) != first { try await Task.sleep(for: .milliseconds(30)) }
+        XCTAssertEqual(settings.favoriteSites.first?.faviconData, first)
+
+        server.updateIcon(newIcon)
+        view.reload()
+        let changed = try FavoriteSiteIconService.prepare(newIcon).data
+        for _ in 0..<100 where settings.iconData(for: url) != changed { try await Task.sleep(for: .milliseconds(30)) }
+        XCTAssertEqual(settings.iconData(for: url), changed)
+        XCTAssertEqual(SearchSettings(defaults: defaults).favoriteSites.first?.faviconData, changed)
     }
 
     func testSidebarSectionsCollapseReorderAndPersistIndependentlyOfBookmarks() throws {
@@ -2005,6 +2198,112 @@ final class WebPopupTests: XCTestCase {
         XCTAssertEqual(model.previewSession.originalURL, source)
     }
 
+    func testIncomingRedirectKeepsTheVisibleFrameAndTheDestinationPreference() async throws {
+        let server = try PopupHTTPFixture()
+        let port = try await server.start()
+        defer { server.stop() }
+        let suite = "IncomingRedirectFrame.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let model = AppModel(defaults: defaults, discoverTargets: { [] })
+        defer { model.closeAllWindows(); defaults.removePersistentDomain(forName: suite) }
+
+        let screen = try XCTUnwrap(NSScreen.main).visibleFrame
+        let incoming = URL(string: "http://127.0.0.1:\(port)/geometry-redirect")!
+        let destination = URL(string: "http://localhost:\(port)/geometry-slow")!
+        let incomingFrame = WindowGeometryService.clamped(
+            NSRect(x: screen.minX + 20, y: screen.minY + 20, width: 680, height: 464), to: screen)
+        let destinationFrame = WindowGeometryService.clamped(
+            NSRect(x: screen.minX + 50, y: screen.minY + 50, width: 820, height: 530), to: screen)
+        model.windowGeometry.save(incomingFrame, for: incoming)
+        model.windowGeometry.save(destinationFrame, for: destination)
+
+        model.showPreview(url: incoming)
+        let page = try XCTUnwrap(model.previewSession.webView)
+        let window = try XCTUnwrap(page.window)
+        XCTAssertTrue(window.isVisible)
+        XCTAssertEqual(window.frame, incomingFrame)
+        let firstViewport = page.bounds.size
+        var visibleFrames: [NSRect] = []
+        let resizing = NotificationCenter.default.publisher(for: NSWindow.didResizeNotification, object: window).sink { _ in
+            if window.isVisible { visibleFrames.append(window.frame) }
+        }
+        defer { resizing.cancel() }
+        try await waitUntil { model.previewSession.lastCommittedURL == destination && !page.isLoading }
+        XCTAssertTrue(visibleFrames.isEmpty)
+        XCTAssertEqual(window.frame, incomingFrame)
+        XCTAssertEqual(page.bounds.size, firstViewport)
+        XCTAssertEqual(model.previewSession.originalURL, incoming)
+        window.performClose(nil)
+        XCTAssertEqual(model.savedWindowFrame(for: destination), destinationFrame)
+
+        model.showPreview(url: destination)
+        XCTAssertEqual(model.previewSession.webView?.window?.frame, destinationFrame)
+    }
+
+    func testSameSiteWindowsCascadeAndOnlyTheFirstWindowSavesItsFrame() async throws {
+        let server = try PopupHTTPFixture()
+        let port = try await server.start()
+        let suite = "SameSiteWindowCascade.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let model = AppModel(defaults: defaults, discoverTargets: { [] })
+        defer {
+            model.closeAllWindows()
+            defaults.removePersistentDomain(forName: suite)
+            server.stop()
+        }
+        model.setPreviewWindowBehavior(.keepOpen)
+        model.setOpensLinksInNewWindows(true)
+        let display = try XCTUnwrap(NSScreen.main).visibleFrame
+        let base = NSRect(x: display.minX + 64, y: display.minY + 100, width: 700, height: 470).integral
+        let firstURL = URL(string: "http://127.0.0.1:\(port)/site")!
+        model.windowGeometry.save(base, for: firstURL)
+
+        func open(_ url: URL) throws -> NSWindow {
+            model.showPreview(url: url)
+            let session = try XCTUnwrap(model.windowRegistry.activeSessions.first { $0.originalURL == url })
+            return try XCTUnwrap(session.webView?.window)
+        }
+
+        let first = try open(firstURL)
+        XCTAssertEqual(first.frame, base)
+        try await waitUntil { model.previewSession.pageTitle == "Original site" }
+        let second = try open(URL(string: firstURL.absoluteString + "#second")!)
+        let secondFrame = base.offsetBy(dx: 24, dy: -24)
+        XCTAssertEqual(second.frame, secondFrame)
+
+        let page = try XCTUnwrap(model.previewSession.webView)
+        _ = try await page.evaluateJavaScript("window.open('/geometry-slow', 'same-site-cascade');true")
+        try await waitUntil {
+            model.windowRegistry.webWindows(openedBy: model.previewSession.windowID).values.first?.window?.isVisible == true
+        }
+        let popup = try XCTUnwrap(model.windowRegistry.webWindows(openedBy: model.previewSession.windowID).values.first?.window)
+        let popupFrame = base.offsetBy(dx: 48, dy: -48)
+        XCTAssertEqual(popup.frame, popupFrame)
+
+        second.performClose(nil)
+        let replacement = try open(URL(string: firstURL.absoluteString + "#replacement")!)
+        XCTAssertEqual(replacement.frame, secondFrame)
+        let movedReplacement = secondFrame.offsetBy(dx: 24, dy: 64)
+        replacement.setFrame(movedReplacement, display: true)
+        XCTAssertEqual(first.frame, base)
+        XCTAssertEqual(popup.frame, popupFrame)
+        XCTAssertEqual(model.savedWindowFrame(for: firstURL), base)
+
+        var movedFirst = base.offsetBy(dx: -32, dy: 48)
+        movedFirst.size.width += 12
+        first.setFrame(movedFirst, display: true)
+        try await waitUntil { model.savedWindowFrame(for: firstURL) == movedFirst }
+        XCTAssertEqual(replacement.frame, movedReplacement)
+        XCTAssertEqual(popup.frame, popupFrame)
+
+        first.performClose(nil)
+        let next = try open(URL(string: firstURL.absoluteString + "#after-first-closed")!)
+        XCTAssertEqual(next.frame, movedFirst)
+        model.closeAllWindows()
+        XCTAssertEqual(model.savedWindowFrame(for: firstURL), movedFirst)
+        XCTAssertEqual(try open(firstURL).frame, movedFirst)
+    }
+
     func testSiteWindowsUseFinalSavedFrameFromTheirFirstVisibleMomentIncludingRedirectsAndFailures() async throws {
         let server = try PopupHTTPFixture()
         let port = try await server.start()
@@ -2209,6 +2508,8 @@ final class WebPopupTests: XCTestCase {
         let closed = try XCTUnwrap(model.linkLibrary.recentLinks.first)
         XCTAssertEqual(closed.address, final.absoluteString, "The last closed location moves above newer visits in other windows")
         XCTAssertEqual(closed.position?.y ?? 0, 1250, accuracy: 2)
+        XCTAssertEqual(model.windowRegistry.closedWindows.last?.url, final)
+        XCTAssertEqual(model.windowRegistry.closedWindows.last?.position?.y ?? 0, 1250, accuracy: 2)
         let persisted = try XCTUnwrap(LinkLibrary(defaults: defaults).recentLinks.first)
         XCTAssertEqual(persisted.address, final.absoluteString)
         XCTAssertEqual(persisted.position?.y ?? 0, 1250, accuracy: 2)
@@ -2224,6 +2525,34 @@ final class WebPopupTests: XCTestCase {
         try await waitUntil { model.linkLibrary.recentLinks.first?.address.hasSuffix("?second") == true }
         session.goBack()
         try await waitUntil { session.currentURL == final && model.linkLibrary.recentLinks.first?.address == final.absoluteString }
+    }
+
+    func testPersistentBrowsingSavesVisitOnCloseAndReadsRecordsOnDemand() async throws {
+        let suite = "OnDemandWebsiteData.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: SiteDataService.enabledKey)
+        let store = WKWebsiteDataStore.nonPersistent()
+        var reads = 0
+        let sites = SiteDataService(defaults: defaults, persistentStore: store, readRecords: {
+            reads += 1
+            return await store.dataRecords(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes())
+        })
+        let model = AppModel(defaults: defaults, siteData: sites, discoverTargets: { [] })
+        defer { model.closeAllWindows() }
+        let server = try PopupHTTPFixture()
+        let port = try await server.start()
+        defer { server.stop() }
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/site"))
+        model.showPreview(url: url)
+        try await waitUntil { model.previewSession.pageTitle == "Original site" && !model.previewSession.isLoading }
+        XCTAssertNotNil(sites.lastVisit(for: "127.0.0.1"))
+        model.closeAllWindows()
+        await Task.yield()
+        XCTAssertEqual(reads, 0)
+        XCTAssertNotNil(SiteDataService(defaults: defaults, persistentStore: store).lastVisit(for: "127.0.0.1"))
+        await sites.refresh()
+        XCTAssertEqual(reads, 1)
     }
 
     func testNetworkRetryAndRealWebContentRecoveryKeepWindowAndHistory() async throws {
@@ -2493,6 +2822,57 @@ final class WebPopupTests: XCTestCase {
         }
     }
 
+    func testReopeningASiteKeepsSharedDataButUsesTheRequestedAccountRoute() async throws {
+        let server = try PopupHTTPFixture()
+        let port = try await server.start()
+        defer { server.stop() }
+        let suite = "ReopenAccountContext.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let store = WKWebsiteDataStore.nonPersistent()
+        let data = SiteDataService(defaults: defaults, persistentStore: store)
+        data.selectModeForPreview(true)
+        let settings = SearchSettings(defaults: defaults, fetchIcon: { _ in Data() })
+        let model = AppModel(defaults: defaults, siteData: data, searchSettings: settings, discoverTargets: { [] })
+        model.setOpensLinksInNewWindows(true)
+        model.setKeepsPreviewVisibleWhenInactive(true)
+        defer { model.closeAllWindows(); defaults.removePersistentDomain(forName: suite) }
+        let entry = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/account-fixture"))
+        let secondAccount = entry.appendingPathComponent("second")
+        model.showPreview(url: entry)
+        try await waitUntil { model.previewSession.pageTitle == "Account first" }
+        let original = try XCTUnwrap(model.previewSession.webView)
+        _ = try await original.evaluateJavaScript("""
+            document.cookie = 'fixture-login=signed-in; Max-Age=3600; Path=/';
+            localStorage.setItem('fixture-site', 'saved');
+            sessionStorage.setItem('fixture-tab', 'selected');
+            true
+            """)
+        original.load(URLRequest(url: secondAccount))
+        try await waitUntil { model.previewSession.pageTitle == "Account second" }
+        XCTAssertEqual(model.previewSession.currentURL, secondAccount)
+        XCTAssertEqual(model.previewSession.originalURL, entry)
+        try XCTUnwrap(original.window).performClose(nil)
+        try await waitUntil { !model.previewSession.isActive }
+
+        model.showPreview(url: entry)
+        try await waitUntil { model.previewSession.pageTitle == "Account first" }
+        let reopened = try XCTUnwrap(model.previewSession.webView)
+        XCTAssertFalse(reopened === original)
+        XCTAssertTrue(reopened.configuration.websiteDataStore === store)
+        let persisted = try await reopened.evaluateJavaScript("""
+            [document.cookie.includes('fixture-login=signed-in'),
+             localStorage.getItem('fixture-site') === 'saved',
+             sessionStorage.getItem('fixture-tab') === null]
+            """) as? [Bool]
+        XCTAssertEqual(persisted, [true, true, true])
+
+        XCTAssertEqual(model.windowRegistry.closedWindows.last?.url, secondAccount)
+        model.restoreClosedWindow()
+        try await waitUntil { model.windowRegistry.windows.last?.title == "Account second" }
+        let accountSession = try XCTUnwrap(model.windowRegistry.activeSessions.first { $0.currentURL == secondAccount })
+        XCTAssertTrue(accountSession.websiteDataStore === store)
+    }
+
     func testBlankLoginWindowsPreserveOpenerMessagingCookiesAndClose() async throws {
         let session = PreviewSession()
         let incoming = URL(string: "https://example.com/shared")!
@@ -2701,7 +3081,7 @@ final class WebPopupTests: XCTestCase {
         defaults.set(true, forKey: "keepsPreviewVisibleWhenInactive")
         let target = BrowserTarget.browser(name: "Safari", applicationURL: URL(fileURLWithPath: "/Applications/Safari.app"))
         let model = AppModel(defaults: defaults, discoverTargets: { [target] })
-        model.refreshTargets()
+        await model.refreshTargets()
         model.siteData.selectModeForPreview(false)
         defer { model.closeAllWindows(); defaults.removePersistentDomain(forName: suite) }
         let sourceURL = URL(string: "http://127.0.0.1:\(port)/site")!
@@ -2885,7 +3265,7 @@ final class WebPopupTests: XCTestCase {
         defaults.set(true, forKey: "keepsPreviewVisibleWhenInactive")
         let target = BrowserTarget.browser(name: "Safari", applicationURL: URL(fileURLWithPath: "/Applications/Safari.app"))
         let model = AppModel(defaults: defaults, discoverTargets: { [target] })
-        model.refreshTargets()
+        await model.refreshTargets()
         model.siteData.selectModeForPreview(false)
         defer { model.closeAllWindows(); defaults.removePersistentDomain(forName: suite) }
         let url = URL(string: "http://127.0.0.1:\(port)/site")!
@@ -3086,6 +3466,99 @@ final class WebPopupTests: XCTestCase {
         XCTAssertTrue(sidebar.window?.isVisible == true)
     }
 
+    func testSettingsModeAndHistoryControlsAtMinimumSizeInBothLanguages() async throws {
+        let suite = "SettingsModeControls.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let previousLanguage = AppLanguage.shared.selection
+        let data = SiteDataService(defaults: defaults, persistentStore: .nonPersistent())
+        let model = AppModel(defaults: defaults, siteData: data, discoverTargets: { [] })
+        defer {
+            model.closeAllWindows()
+            defaults.removePersistentDomain(forName: suite)
+            AppLanguage.shared.set(previousLanguage)
+        }
+        await model.applyWelcomeMode(.browser)
+        let library = model.linkLibrary
+        library.recordVisit(URL(string: "https://example.com/article")!, title: "Article")
+        library.flushHistory()
+        library.setEnabled(false)
+        model.showSettings(page: .general)
+        let window = try XCTUnwrap(model.settingsWindow)
+        window.setContentSize(window.contentMinSize)
+
+        func element(_ id: String, in window: NSWindow) async throws -> NSObject {
+            let content = try XCTUnwrap(window.contentView)
+            try await waitUntil { self.accessibilityNode(in: content, identifier: id) != nil }
+            return try XCTUnwrap(accessibilityNode(in: content, identifier: id))
+        }
+        func press(_ id: String, in window: NSWindow) async throws {
+            let button = try await element(id, in: window)
+            XCTAssertEqual(button.value(forKey: "accessibilityPerformPress") as? Bool, true)
+        }
+        func snapshot(_ window: NSWindow, name: String) throws {
+            let view = try XCTUnwrap(window.contentView)
+            view.layoutSubtreeIfNeeded()
+            let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+            try png.write(to: URL(fileURLWithPath: "/tmp/linklet-settings-\(name).png"))
+        }
+
+        for (language, appearance) in [("ru", NSAppearance.Name.accessibilityHighContrastAqua),
+                                       ("en", .accessibilityHighContrastDarkAqua)] {
+            AppLanguage.shared.set(language)
+            window.appearance = NSAppearance(named: appearance)
+            model.settingsPage = .sidebar
+            _ = try await element("settings-sidebar-enabled", in: window)
+            _ = try await element("settings-sidebar-type-search", in: window)
+            try snapshot(window, name: "sidebar-\(language)")
+            try await press("settings-open-fullscreen", in: window)
+            _ = try await element("settings-fullscreen-panels", in: window)
+            XCTAssertFalse(library.isEnabled)
+            try snapshot(window, name: "fullscreen-\(language)")
+
+            model.searchSettings.setEnabled(false)
+            model.settingsPage = .search
+            _ = try await element("settings-quick-search-enabled", in: window)
+            _ = try await element("settings-search-panel-style", in: window)
+            _ = try await element("settings-search-engine", in: window)
+            model.searchSettings.setEnabled(true)
+            try snapshot(window, name: "quick-search-\(language)")
+            try await press("settings-open-fullscreen", in: window)
+            _ = try await element("settings-fullscreen-panels", in: window)
+            model.settingsPage = .browsers
+            _ = try await element("settings-show-open-in-button", in: window)
+            _ = try await element("settings-browser-menu-trigger", in: window)
+
+            model.settingsPage = .sites
+            library.requestHistoryMode(.session)
+            _ = try await element("settings-history-mode-cancel", in: window)
+            try snapshot(window, name: "history-\(language)")
+            try await press("settings-history-mode-cancel", in: window)
+            XCTAssertEqual(library.historyMode, .saved)
+            XCTAssertEqual(library.recentLinks.first?.title, "Article")
+
+            model.settingsPage = .general
+            try await press("settings-choose-mode", in: window)
+            try await waitUntil { window.attachedSheet?.contentView != nil }
+            let sheet = try XCTUnwrap(window.attachedSheet)
+            _ = try await element("mode-quick-preview", in: sheet)
+            try snapshot(sheet, name: "mode-\(language)")
+            try await press("mode-browser", in: sheet)
+            try await press("settings-apply-mode", in: sheet)
+            try await waitUntil { window.attachedSheet == nil }
+            XCTAssertEqual(model.currentWelcomeMode, .browser)
+            XCTAssertEqual(library.recentLinks.first?.title, "Article")
+        }
+        model.settingsPage = .sites
+        library.requestHistoryMode(.session)
+        try await press("settings-history-mode-confirm", in: window)
+        XCTAssertEqual(library.historyMode, .session)
+        XCTAssertNil(defaults.data(forKey: "recentLinks"))
+        XCTAssertEqual(library.recentLinks.first?.title, "Article")
+        XCTAssertNil(model.currentWelcomeMode)
+    }
+
     private func accessibilityNode(in value: Any, identifier: String) -> NSObject? {
         guard let element = value as? NSObject else { return nil }
         // SwiftUI AX elements expose these selectors without adopting the full
@@ -3161,6 +3634,88 @@ final class WebPopupTests: XCTestCase {
         XCTAssertTrue(popupWindow.isVisible, "Closing the background preview must not close the key window")
     }
 
+    func testSidebarHoverKeepsTheLivePreviewKeyUntilTheSidebarIsOpenedExplicitly() async throws {
+        let server = try PopupHTTPFixture()
+        let port = try await server.start()
+        defer { server.stop() }
+        let suite = "SidebarPreviewFocus.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let model = AppModel(defaults: defaults, discoverTargets: { [] })
+        model.setKeepsPreviewVisibleWhenInactive(true)
+        model.linkLibrary.setEnabled(true)
+        model.linkLibrary.setShowsSidebarSearch(true)
+        model.linkLibrary.setShowsRevealIndicator(false)
+        let sidebar = SidebarWindowController(model: model, reduceMotion: { true })
+        defer {
+            sidebar.hide(animated: false)
+            model.linkLibrary.setEnabled(false)
+            model.closeAllWindows()
+            defaults.removePersistentDomain(forName: suite)
+        }
+
+        let url = URL(string: "http://127.0.0.1:\(port)/hover-cards")!
+        model.showPreview(url: url)
+        let page = try XCTUnwrap(model.previewSession.webView)
+        let preview = try XCTUnwrap(page.window)
+        try await waitUntil { preview.isKeyWindow && page.title == "Hover cards" }
+        let screen = try XCTUnwrap(preview.screen)
+        let edge = NSPoint(x: screen.frame.minX, y: screen.visibleFrame.midY)
+        let now = Date()
+        sidebar.pollMouse(at: edge, now: now)
+        sidebar.pollMouse(at: edge, now: now.addingTimeInterval(1))
+        XCTAssertTrue(sidebar.isPresented)
+        XCTAssertTrue(preview.isKeyWindow, "A pointer-only reveal must preserve the live page's focus")
+        XCTAssertFalse(sidebar.window?.isKeyWindow == true)
+
+        sidebar.show()
+        XCTAssertTrue(sidebar.window?.isKeyWindow == true, "An explicit sidebar command still takes keyboard input")
+        sidebar.hide(animated: false)
+        try await waitUntil { preview.isKeyWindow }
+        XCTAssertTrue(preview.firstResponder === page)
+        XCTAssertTrue(model.previewSession.webView === page)
+    }
+
+    func testFirstDocumentUpdatesHoverUnderAStationaryPointer() async throws {
+        let pointer = CGEvent(source: nil)?.location
+        defer { if let pointer { CGWarpMouseCursorPosition(pointer) } }
+        let server = try PopupHTTPFixture()
+        let port = try await server.start()
+        defer { server.stop() }
+        let suite = "StationaryFirstHover.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let model = AppModel(defaults: defaults, discoverTargets: { [] })
+        defer { model.closeAllWindows(); defaults.removePersistentDomain(forName: suite) }
+
+        let url = URL(string: "http://127.0.0.1:\(port)/hover-cards")!
+        let screen = try XCTUnwrap(NSScreen.main).visibleFrame
+        let frame = NSRect(x: screen.minX + 20, y: screen.midY - 230, width: 680, height: 464)
+        model.windowGeometry.save(frame, for: url)
+        // Put the pointer over the future card before the view or document exists.
+        let position = NSPoint(x: frame.minX + PreviewLayout.contentInset + 100,
+                               y: frame.maxY - PreviewLayout.topBarHeight - 100)
+        CGWarpMouseCursorPosition(CGPoint(x: position.x, y: (NSScreen.screens.first?.frame.maxY ?? 0) - position.y))
+        let started = ProcessInfo.processInfo.systemUptime
+        model.handleIncoming(urls: [url])
+        let page = try XCTUnwrap(model.previewSession.webView)
+        let window = try XCTUnwrap(page.window)
+        XCTAssertTrue(window.isVisible)
+        let ordered = ProcessInfo.processInfo.systemUptime
+
+        try await waitUntil { window.isKeyWindow && window.firstResponder === page && page.title == "Hover cards" }
+        XCTAssertTrue(window.initialFirstResponder === page)
+        XCTAssertEqual(NSWindow.windowNumber(at: NSEvent.mouseLocation, belowWindowWithWindowNumber: 0), window.windowNumber)
+        try await waitUntil {
+            (try? await page.evaluateJavaScript("""
+                document.getElementById('a').matches(':hover') &&
+                document.getElementById('a').dataset.trusted === 'yes' &&
+                document.getElementById('a').dataset.pointer === 'yes' && window.lastMove === 'a'
+                """)) as? Bool == true && NSCursor.current == .pointingHand
+        }
+        let interactive = ProcessInfo.processInfo.systemUptime
+        let paint = try await page.evaluateJavaScript("performance.getEntriesByName('first-contentful-paint')[0]?.startTime ?? -1") as? Double ?? -1
+        print("FIRST-PAGE ordered-ms=\(Int((ordered - started) * 1000)) webkit-paint-ms=\(paint) hover-observed-ms=\(Int((interactive - started) * 1000))")
+    }
+
     func testWebCardHoverBeforeFirstClickAfterAddressEditingAndDrawerDismissal() async throws {
         let pointer = CGEvent(source: nil)?.location
         defer { if let pointer { CGWarpMouseCursorPosition(pointer) } }
@@ -3176,13 +3731,6 @@ final class WebPopupTests: XCTestCase {
         var page = try XCTUnwrap(model.previewSession.webView), window = try XCTUnwrap(model.previewSession.webView?.window)
         try await waitUntil { window.isKeyWindow }
         XCTAssertEqual(window.alphaValue, 1, "The initial window is ready for the first mouse movement")
-        // A host or a panel can leave movement delivery disabled. Loading a
-        // document must restore it even before AppKit sends a pointer event.
-        let toolbarPoint = window.convertPoint(toScreen: page.convert(NSPoint(x: 200, y: -15), to: nil))
-        CGWarpMouseCursorPosition(CGPoint(x: toolbarPoint.x, y: (NSScreen.screens.first?.frame.maxY ?? 0) - toolbarPoint.y))
-        window.acceptsMouseMovedEvents = false
-        _ = page.reload()
-        try await waitUntil { !page.isLoading && window.acceptsMouseMovedEvents }
         func move(_ x: CGFloat, _ y: CGFloat) throws {
             let location = page.convert(NSPoint(x: x, y: y), to: nil)
             let screen = window.convertPoint(toScreen: location)
@@ -3212,6 +3760,13 @@ final class WebPopupTests: XCTestCase {
         }
         try await checkHover("before-click")
         try await waitUntil { NSCursor.current == .pointingHand }
+        // A host or a panel can leave movement delivery disabled. Loading a
+        // document must restore it even before AppKit sends a pointer event.
+        try move(200, -15)
+        window.acceptsMouseMovedEvents = false
+        _ = page.reload()
+        try await waitUntil { !page.isLoading && window.acceptsMouseMovedEvents }
+        try await checkHover("after-reload")
         let other = NSWindow(contentRect: window.frame, styleMask: [.titled], backing: .buffered, defer: false)
         other.isReleasedWhenClosed = false
         defer { other.close() }
@@ -3253,6 +3808,25 @@ final class WebPopupTests: XCTestCase {
         page = popup.webView; window = try XCTUnwrap(popup.window)
         try await waitUntil { window.alphaValue == 1 && window.isKeyWindow }
         try await checkHover("popup-key")
+
+        // Both panels borrow keyboard focus from the same live popup.
+        model.searchSettings.setPanelDesign(.floating)
+        model.openQuickSearch()
+        let searchPanel = try XCTUnwrap(model.quickSearchWindow)
+        try await waitUntil { searchPanel.isKeyWindow && !window.isKeyWindow }
+        window.acceptsMouseMovedEvents = false
+        model.toggleSearch()
+        try await waitUntil { window.isKeyWindow && window.acceptsMouseMovedEvents }
+        XCTAssertTrue(popup.session.webView === page)
+        try await checkHover("quick-search-closed")
+
+        model.showSidebar()
+        try await waitUntil { model.isSidebarPresented && NSApp.keyWindow is NSPanel && !window.isKeyWindow }
+        window.acceptsMouseMovedEvents = false
+        model.hideSidebar()
+        try await waitUntil { window.isKeyWindow && window.acceptsMouseMovedEvents }
+        XCTAssertTrue(popup.session.webView === page)
+        try await checkHover("sidebar-closed")
     }
 
     func testWebWindowDeliversMouseMovesAfterTextEntryAndMapDragging() async throws {
@@ -3378,22 +3952,121 @@ final class WebPopupTests: XCTestCase {
         let model = AppModel(defaults: defaults, discoverTargets: { [] })
         model.siteData.selectModeForPreview(false)
         model.setOpensLinksInNewWindows(true)
+        model.searchSettings.setPanelDesign(.notch)
         defer { model.closeAllWindows(); defaults.removePersistentDomain(forName: suite) }
         let url = URL(string: "http://127.0.0.1:\(port)/site")!
         model.showPreview(url: url)
         try await waitUntil { model.windowRegistry.windows.first?.title == "Original site" }
         let originalView = try XCTUnwrap(model.previewSession.webView)
-        model.showPreview(url: url)
+        model.openQuickSearch()
+        let searchPanel = try XCTUnwrap(model.quickSearchWindow)
+        try await waitUntil { searchPanel.isKeyWindow }
+        model.handleIncoming(urls: [url])
+        XCTAssertFalse(searchPanel.isVisible, "An incoming link must also release Quick Search when opening a second window")
         try await waitUntil { model.windowRegistry.windows.count == 2 && model.windowRegistry.windows.last?.title == "Original site" }
+        XCTAssertTrue(model.windowRegistry.activeSessions.allSatisfy { $0.adBlockService === model.adBlockService })
+        try await waitUntil { model.windowRegistry.windows.last?.isKey == true }
         XCTAssertEqual(model.windowRegistry.windows.map(\.url), [url, url])
         XCTAssertNotEqual(model.windowRegistry.windows.first?.id, model.windowRegistry.windows.last?.id)
         XCTAssertTrue(model.windowRegistry.windows.allSatisfy { $0.parentID == nil })
         model.windowRegistry.close(try XCTUnwrap(model.windowRegistry.windows.last?.id))
         XCTAssertEqual(model.windowRegistry.windows.map(\.id), [model.previewSession.windowID])
+        try await waitUntil { originalView.window?.isKeyWindow == true }
         XCTAssertTrue(model.previewSession.webView === originalView)
         XCTAssertEqual(model.previewSession.pageTitle, "Original site")
+        model.openQuickSearch()
+        let reopenedSearch = try XCTUnwrap(model.quickSearchWindow)
+        XCTAssertTrue(reopenedSearch.isVisible)
         model.closeAllWindows()
         XCTAssertTrue(model.windowRegistry.windows.isEmpty)
+        XCTAssertFalse(reopenedSearch.isVisible)
+    }
+
+    func testIncomingLinkHandsFocusToItsPageFromPanelsAndAddressField() async throws {
+        let pointer = CGEvent(source: nil)?.location
+        defer { if let pointer { CGWarpMouseCursorPosition(pointer) } }
+        let server = try PopupHTTPFixture()
+        let port = try await server.start()
+        defer { server.stop() }
+        let suite = "IncomingWindowFocus.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let model = AppModel(defaults: defaults, discoverTargets: { [] })
+        model.searchSettings.setPanelDesign(.floating)
+        model.linkLibrary.setEnabled(true)
+        defer { model.closeAllWindows(); defaults.removePersistentDomain(forName: suite) }
+
+        let url = URL(string: "http://127.0.0.1:\(port)/hover-cards")!
+        let screen = try XCTUnwrap(NSScreen.main).visibleFrame
+        let frame = NSRect(x: screen.minX + 20, y: screen.midY - 230, width: 680, height: 464)
+        model.windowGeometry.save(frame, for: url)
+        model.openQuickSearch()
+        let search = try XCTUnwrap(model.quickSearchWindow)
+        try await waitUntil { search.isKeyWindow }
+
+        func openPage() async throws -> WKWebView {
+            let position = NSPoint(x: frame.minX + PreviewLayout.contentInset + 100,
+                                   y: frame.maxY - PreviewLayout.topBarHeight - 100)
+            CGWarpMouseCursorPosition(CGPoint(x: position.x, y: (NSScreen.screens.first?.frame.maxY ?? 0) - position.y))
+            let oldView = model.previewSession.webView
+            model.handleIncoming(urls: [url])
+            XCTAssertFalse(search.isVisible)
+            XCTAssertFalse(model.isSidebarPresented)
+            try await waitUntil { model.previewSession.webView != nil && model.previewSession.webView !== oldView }
+            let page = try XCTUnwrap(model.previewSession.webView)
+            let window = try XCTUnwrap(page.window)
+            try await waitUntil {
+                guard window.isKeyWindow, window.firstResponder === page else { return false }
+                return (try? await page.evaluateJavaScript("""
+                    document.getElementById('a').matches(':hover') &&
+                    document.getElementById('a').dataset.trusted === 'yes' && window.lastMove === 'a'
+                    """)) as? Bool == true
+            }
+            return page
+        }
+
+        let first = try await openPage()
+        let window = try XCTUnwrap(first.window)
+        model.showSidebar()
+        XCTAssertTrue(model.isSidebarPresented)
+        let sidebar = try XCTUnwrap(NSApp.keyWindow)
+        XCTAssertFalse(sidebar === window)
+        let second = try await openPage()
+        XCTAssertFalse(sidebar.isVisible)
+        XCTAssertTrue(second.window === window, "Quick Look reuses the current window")
+
+        let content = try XCTUnwrap(window.contentView)
+        let address = try XCTUnwrap(accessibilityNode(in: content, identifier: "preview-address-disclosure") as? NSButton)
+        address.performClick(nil)
+        try await waitUntil { (window.firstResponder as? NSTextView)?.isFieldEditor == true }
+        let third = try await openPage()
+        XCTAssertTrue(third.window === window && window.firstResponder === third)
+    }
+
+    func testIncomingURLBatchFollowsWindowPreferenceAndInputOrder() async throws {
+        let server = try PopupHTTPFixture()
+        let port = try await server.start()
+        defer { server.stop() }
+        let suite = "IncomingURLBatch.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        var discoveries = 0
+        let model = AppModel(defaults: defaults, discoverTargets: { discoveries += 1; return [] })
+        await model.refreshTargets()
+        defer { model.closeAllWindows(); defaults.removePersistentDomain(forName: suite) }
+        let first = URL(string: "http://127.0.0.1:\(port)/site")!
+        let second = URL(string: "http://127.0.0.1:\(port)/hover-cards")!
+        let batch = [URL(fileURLWithPath: "/tmp/fixture"), first, URL(string: "linklet://unsupported")!, second]
+        model.handleIncoming(urls: batch + [URL(string: "linklet://search?text=fixture")!])
+        XCTAssertEqual(model.previewSession.originalURL, first)
+        XCTAssertEqual(model.windowRegistry.windows.map(\.url), [first])
+
+        model.closeAllWindows()
+        model.setOpensLinksInNewWindows(true)
+        model.handleIncoming(urls: batch)
+        try await waitUntil { model.windowRegistry.windows.count == 2 && model.windowRegistry.windows.allSatisfy { !$0.isLoading } }
+        XCTAssertEqual(model.windowRegistry.windows.map(\.url), [first, second])
+        XCTAssertEqual(Set(model.windowRegistry.activeSessions.compactMap(\.originalURL)), [first, second])
+        XCTAssertTrue(model.windowRegistry.windows.last?.isKey == true)
+        XCTAssertEqual(discoveries, 1, "Opening several pages must not scan installed browsers for each window")
     }
 
     func testRegistryExcludesWelcomeAndDropsReleasedEntries() throws {
@@ -3414,6 +4087,58 @@ final class WebPopupTests: XCTestCase {
         session.endSession()
     }
 
+    func testClosingPreviewWindowsDetachesPagesAndControllers() async throws {
+        let server = try PopupHTTPFixture()
+        let port = try await server.start()
+        defer { server.stop() }
+        let suite = "ClosedPreviewLifetime.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let data = SiteDataService(defaults: defaults, persistentStore: .nonPersistent())
+        let blocker = AdBlockService(defaults: defaults, automaticUpdates: false)
+        let settings = SearchSettings(defaults: defaults, fetchIcon: { _ in Data() })
+        let model = AppModel(defaults: defaults, siteData: data, searchSettings: settings,
+                             adBlockService: blocker, discoverTargets: { [] })
+        await model.applyWelcomeMode(.browser)
+        defer { model.closeAllWindows(); defaults.removePersistentDomain(forName: suite) }
+        let origin = "http://127.0.0.1:\(port)"
+        for round in 1...3 {
+            for count in 1...3 {
+                let url = URL(string: "\(origin)/history-reader?lifetime=\(round)-\(count)")!
+                model.showPreview(url: url)
+                try await waitUntil {
+                    let sessions = model.windowRegistry.activeSessions
+                    return sessions.count == count && sessions.contains { $0.currentURL == url && $0.pageTitle == "Reader" && !$0.isLoading }
+                }
+            }
+            _ = try await model.previewSession.webView?.evaluateJavaScript("window.open('/site', 'lifetime-\(round)'); true")
+            try await waitUntil {
+                let sessions = model.windowRegistry.activeSessions
+                return sessions.count == 4 && sessions.allSatisfy { !$0.isLoading && $0.webView != nil }
+            }
+            // A site-created window can be registered before WebKit's first frame is visible.
+            let pages: [(window: PreviewWindow, view: WKWebView)]
+            do {
+                let popupWindows = model.windowRegistry.webWindows(openedBy: model.previewSession.windowID)
+                pages = try model.windowRegistry.activeSessions.map { session in
+                    let view = try XCTUnwrap(session.webView)
+                    let window = try XCTUnwrap((view.window ?? popupWindows[session.windowID]?.window) as? PreviewWindow)
+                    return (window, view)
+                }
+            }
+            model.windowRegistry.closeAll()
+            XCTAssertTrue(model.windowRegistry.activeSessions.isEmpty)
+            try await waitUntil {
+                pages.allSatisfy { $0.window.windowController == nil && $0.window.contentViewController == nil }
+            }
+            for (window, view) in pages {
+                XCTAssertFalse(window.isVisible)
+                XCTAssertNil(window.previewSession)
+                XCTAssertNil(view.navigationDelegate)
+                XCTAssertNil(view.uiDelegate)
+            }
+        }
+    }
+
     func testCompactBrowserMenuIncludesPrimaryAndSingleBrowserAndButtonIsOptional() async throws {
         let server = try PopupHTTPFixture(); let port = try await server.start()
         defer { server.stop() }
@@ -3424,7 +4149,7 @@ final class WebPopupTests: XCTestCase {
         let duck = BrowserTarget.browser(name: "DuckDuckGo", applicationURL: URL(fileURLWithPath: "/Applications/DuckDuckGo.app"))
         let model = AppModel(defaults: defaults, discoverTargets: { [first, preferred, duck] })
         defer { model.closeAllWindows(); defaults.removePersistentDomain(forName: suite) }
-        model.refreshTargets()
+        await model.refreshTargets()
         model.setPreferredTarget(preferred.id)
         model.setKeepsPreviewVisibleWhenInactive(true)
         model.showPreview(url: URL(string: "http://127.0.0.1:\(port)/download-page")!)
@@ -3568,7 +4293,7 @@ final class WebPopupTests: XCTestCase {
             applicationURL: URL(fileURLWithPath: "/Applications/DrawerFixture\($0).app")) }
         let model = AppModel(defaults: defaults, discoverTargets: { targets })
         defer { model.closeAllWindows(); defaults.removePersistentDomain(forName: suite) }
-        model.refreshTargets()
+        await model.refreshTargets()
         model.setKeepsPreviewVisibleWhenInactive(true)
         model.showPreview(url: URL(string: "http://127.0.0.1:\(port)/download-page")!)
         try await waitUntil { model.previewSession.pageTitle == "Downloads fixture" }
@@ -4132,6 +4857,12 @@ final class WebPopupTests: XCTestCase {
         let suite = "DownloadHistoryUI.\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
+        let screen = try XCTUnwrap(NSScreen.main)
+        let pointer = CGEvent(source: nil)?.location
+        defer { if let pointer { CGWarpMouseCursorPosition(pointer) } }
+        // Manual opening must not be dismissed by the runner's pointer crossing the sidebar.
+        CGWarpMouseCursorPosition(CGPoint(x: screen.visibleFrame.midX,
+            y: (NSScreen.screens.first?.frame.maxY ?? 0) - screen.visibleFrame.midY))
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try Data("keep downloaded file".utf8).write(to: file)
         defer { try? FileManager.default.removeItem(at: file) }
@@ -4150,7 +4881,7 @@ final class WebPopupTests: XCTestCase {
         defer { sidebar.hide(animated: false) }
         sidebar.showDownloads()
         XCTAssertEqual(manager.historyDisplayLimit, 10)
-        let view = SidebarView(model: model, dismiss: {}, editor: sidebar.editor)
+        let view = SidebarView(model: model, dismiss: {}, editor: sidebar.editor, activateWindow: model.windowRegistry.activate)
         XCTAssertEqual(view.matchingDownloads.count, 10)
         model.linkLibrary.setShowsSidebarSearch(true)
         sidebar.editor.query = "file-0.txt"
@@ -4160,7 +4891,10 @@ final class WebPopupTests: XCTestCase {
         try await waitUntil { self.accessibilityNode(in: content, identifier: "sidebar-downloads-show-more") != nil }
         XCTAssertNotNil(accessibilityNode(in: content, identifier: "sidebar-downloads-clear-history"))
         manager.requestHistoryClear()
-        try await waitUntil { self.accessibilityNode(in: content, identifier: "sidebar-download-history-confirmation") != nil }
+        try await waitUntil {
+            content.layoutSubtreeIfNeeded()
+            return self.accessibilityNode(in: content, identifier: "sidebar-download-history-confirmation") != nil
+        }
         manager.cancelHistoryClear()
         manager.confirmHistoryClear()
         XCTAssertEqual(manager.items.count, 23)
@@ -4225,6 +4959,185 @@ final class WebPopupTests: XCTestCase {
         XCTAssertEqual(restored.items.map(\.id), [live.id])
         XCTAssertEqual(restored.items.first?.state, .finished)
         XCTAssertEqual(try Data(contentsOf: XCTUnwrap(live.destination)).count, 524_288)
+    }
+
+    func testDownloadEdgeAnimatesItsTabAndExpansionWithSidebarInsets() async throws {
+        let suite = "DownloadEdgeMotion.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let library = LinkLibrary(defaults: defaults)
+        library.setSidebarAppearance(.black)
+        let item = DownloadItem()
+        item.filename = "Archive.zip"
+        item.state = .downloading
+        item.received = 25
+        item.expected = 100
+        let edge = DownloadEdgeWindowController(library: library, downloads: DownloadManager(), reduceMotion: { false })
+        defer { edge.hide() }
+        let screen = try XCTUnwrap(NSScreen.main)
+        let outside = NSPoint(x: screen.visibleFrame.midX, y: screen.visibleFrame.midY)
+        edge.poll(at: outside, transfers: [item])
+        let panel = try XCTUnwrap(edge.window)
+        let content = try XCTUnwrap(panel.contentView)
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertEqual(edge.reveal.progress, 0)
+        XCTAssertEqual(edge.reveal.shoulderProgress, 0)
+        try await waitUntil { edge.reveal.progress > 0 && edge.reveal.shoulderProgress == 1 }
+        try await Task.sleep(for: .milliseconds(160))
+        let compact = edge.reveal.progress
+        XCTAssertLessThan(compact, 1)
+
+        func visibleIconRows() throws -> (rows: [Int], height: Int, scale: CGFloat) {
+            content.layoutSubtreeIfNeeded()
+            let bitmap = try XCTUnwrap(content.bitmapImageRepForCachingDisplay(in: content.bounds))
+            content.cacheDisplay(in: content.bounds, to: bitmap)
+            let scale = CGFloat(bitmap.pixelsHigh) / content.bounds.height
+            let stripWidth = min(bitmap.pixelsWide, Int(32 * scale))
+            let rows = (0..<bitmap.pixelsHigh).filter { y in
+                (0..<stripWidth).contains { x in
+                    guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { return false }
+                    return color.alphaComponent > 0.5 && color.redComponent > 0.36
+                }
+            }
+            return (rows, bitmap.pixelsHigh, scale)
+        }
+        let collapsed = try visibleIconRows()
+        let first = try XCTUnwrap(collapsed.rows.first)
+        let last = try XCTUnwrap(collapsed.rows.last)
+        let bodyInset = SidebarContour.cornerRadiusLimit + SidebarLayout.verticalInset
+        XCTAssertGreaterThanOrEqual(CGFloat(first) / collapsed.scale, bodyInset - 1)
+        XCTAssertGreaterThanOrEqual(CGFloat(collapsed.height - 1 - last) / collapsed.scale, bodyInset - 1)
+        XCTAssertGreaterThan(CGFloat(last - first) / collapsed.scale, 36, "The compact tab draws both the header and the file icon")
+
+        let tab = NSPoint(x: panel.frame.minX + 24, y: panel.frame.midY)
+        XCTAssertTrue(edge.poll(at: tab, transfers: [item]))
+        XCTAssertEqual(edge.reveal.progress, compact)
+        try await waitUntil { edge.reveal.progress > compact && edge.reveal.progress < 1 }
+        try await waitUntil { edge.reveal.progress == 1 }
+        XCTAssertEqual(try visibleIconRows().rows, collapsed.rows)
+    }
+
+    func testDownloadEdgeGroupsLiveTransfersAndKeepsItsRowsUntilPointerExit() async throws {
+        let server = try PopupHTTPFixture()
+        let port = try await server.start()
+        defer { server.stop() }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let suite = "DownloadEdge.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let originalPointer = CGEvent(source: nil)?.location
+        var destinations = 0
+        let manager = DownloadManager { _ in
+            destinations += 1
+            return folder.appendingPathComponent(destinations == 1 ? "Archive.zip" : "Image.dmg")
+        }
+        let model = AppModel(defaults: defaults, windowRegistry: BrowserWindowRegistry(downloads: manager),
+            discoverTargets: { [] })
+        model.setKeepsPreviewVisibleWhenInactive(true)
+        model.linkLibrary.setEnabled(true)
+        model.linkLibrary.setSidebarAppearance(.black)
+        model.linkLibrary.setHidesInFullScreen(true)
+        var fullscreenDisplays: Set<CGDirectDisplayID> = []
+        let policy = PanelFullscreenPolicy(library: model.linkLibrary,
+            presentationOptions: { [] }, fullscreenDisplays: { fullscreenDisplays })
+        let sidebar = SidebarWindowController(model: model, reduceMotion: { true }, fullscreenPolicy: policy)
+        defer {
+            model.linkLibrary.setEnabled(false)
+            model.closeAllWindows()
+            manager.cancelAll()
+            if let originalPointer { CGWarpMouseCursorPosition(originalPointer) }
+            defaults.removePersistentDomain(forName: suite)
+        }
+
+        let screen = try XCTUnwrap(NSScreen.main)
+        let away = NSPoint(x: screen.visibleFrame.midX, y: screen.visibleFrame.midY)
+        func movePointer(to point: NSPoint) {
+            CGWarpMouseCursorPosition(CGPoint(x: point.x, y: (NSScreen.screens.first?.frame.maxY ?? 0) - point.y))
+            sidebar.pollMouse(at: point, now: Date())
+        }
+        movePointer(to: away)
+        XCTAssertNil(sidebar.downloadEdge.window, "With no transfers, there is no edge window to open")
+        model.showPreview(url: URL(string: "http://127.0.0.1:\(port)/download-page")!)
+        let view = try XCTUnwrap(model.previewSession.webView)
+        let preview = try XCTUnwrap(view.window)
+        try await waitUntil { model.previewSession.pageTitle == "Downloads fixture" && preview.isKeyWindow }
+        for count in 1...2 {
+            _ = try await view.evaluateJavaScript("document.getElementById('slow').click();true")
+            try await waitUntil { manager.items.count == count && manager.items.last?.state == .downloading }
+        }
+        try await waitUntil {
+            manager.items.allSatisfy { $0.isTransferring && $0.received > 0 }
+                && sidebar.downloadEdge.window?.isVisible == true
+        }
+        let panel = try XCTUnwrap(sidebar.downloadEdge.window)
+        let content = try XCTUnwrap(panel.contentView)
+        XCTAssertTrue(panel.ignoresMouseEvents)
+        XCTAssertFalse(panel.canBecomeKey)
+
+        let files = manager.items
+        func row(for item: DownloadItem) -> NSObject? {
+            accessibilityNode(in: content, identifier: "download-edge-row-\(item.id.uuidString)")
+        }
+        func rowFrame(for item: DownloadItem) throws -> NSRect {
+            let element = try XCTUnwrap(row(for: item))
+            return try XCTUnwrap(element.value(forKey: "accessibilityFrame") as? NSValue).rectValue
+        }
+        try await waitUntil { files.allSatisfy { row(for: $0) != nil } }
+        let anchors = try files.map(rowFrame)
+        movePointer(to: NSPoint(x: panel.frame.minX + 24, y: anchors[0].midY))
+        XCTAssertFalse(panel.ignoresMouseEvents, "Hovering the shared tab expands just the downloads")
+        XCTAssertFalse(sidebar.isPresented)
+        XCTAssertTrue(preview.isKeyWindow)
+        let inList = NSPoint(x: panel.frame.midX, y: anchors[0].midY)
+        fullscreenDisplays = [try XCTUnwrap(FullscreenWindows.displayID(of: screen))]
+        sidebar.refreshFullScreenAvailability()
+        XCTAssertFalse(panel.isVisible, "A borderless fullscreen window also hides expanded downloads")
+        movePointer(to: inList)
+        XCTAssertFalse(panel.isVisible, "Live transfers cannot bring back the tab over fullscreen")
+        fullscreenDisplays = []
+        movePointer(to: inList)
+        XCTAssertTrue(panel.isVisible)
+        movePointer(to: NSPoint(x: panel.frame.minX + 24, y: anchors[0].midY))
+        movePointer(to: inList)
+        let expanded = try files.map(rowFrame)
+        XCTAssertEqual(sidebar.downloadEdge.reveal.progress, 1, "Reduce Motion expands without animating")
+        for (compactRow, openRow) in zip(anchors, expanded) {
+            XCTAssertEqual(compactRow.minX, openRow.minX, accuracy: 1)
+            XCTAssertEqual(compactRow.midY, openRow.midY, accuracy: 1)
+        }
+        movePointer(to: away)
+        XCTAssertTrue(panel.isVisible, "Live transfers keep their compact tab after the pointer leaves")
+        XCTAssertTrue(panel.ignoresMouseEvents)
+        movePointer(to: NSPoint(x: panel.frame.minX + 24, y: anchors[0].midY))
+        movePointer(to: inList)
+
+        let percentID = "download-edge-percent-\(files[0].id.uuidString)"
+        let cancelID = "download-edge-cancel-\(files[0].id.uuidString)"
+        func cancelControl() -> NSObject? { accessibilityNode(in: content, identifier: cancelID) }
+        XCTAssertNil(cancelControl(), "The rest of the row must not reveal a cancel control")
+        try await waitUntil { self.accessibilityNode(in: content, identifier: percentID) != nil }
+        let percent = try XCTUnwrap(accessibilityNode(in: content, identifier: percentID))
+        let percentFrame = try XCTUnwrap(percent.value(forKey: "accessibilityFrame") as? NSValue).rectValue
+        let percentPoint = NSPoint(x: percentFrame.midX, y: percentFrame.midY)
+        movePointer(to: percentPoint)
+        try await waitUntil { cancelControl() != nil }
+        XCTAssertNil(accessibilityNode(in: content, identifier: "download-edge-cancel-\(files[1].id.uuidString)"))
+        movePointer(to: inList)
+        try await waitUntil { cancelControl() == nil && self.accessibilityNode(in: content, identifier: percentID) != nil }
+        let firstRow = try XCTUnwrap(row(for: files[0]))
+        let actions = try XCTUnwrap(firstRow.value(forKey: "accessibilityCustomActions") as? [NSAccessibilityCustomAction])
+        let cancel = try XCTUnwrap(actions.first { $0.name == L("Cancel download of %@", files[0].filename) })
+        XCTAssertTrue(cancel.handler?() ?? false, "Assistive technology can cancel without hovering over the percentage")
+        try await waitUntil { files[0].state == .cancelled && files[1].state == .finished }
+        sidebar.pollMouse(at: inList, now: Date())
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertFalse(panel.ignoresMouseEvents)
+        XCTAssertTrue(files.allSatisfy { row(for: $0) != nil })
+        movePointer(to: away)
+        XCTAssertFalse(panel.isVisible)
+        movePointer(to: NSPoint(x: panel.frame.minX + 24, y: anchors[0].midY))
+        XCTAssertFalse(panel.isVisible, "Completed downloads alone cannot reopen the edge panel")
     }
 
     func testDownloadsUseNativeRequestsForAttachmentsPOSTBlobDataAndSiteWindows() async throws {
@@ -4300,6 +5213,65 @@ final class WebPopupTests: XCTestCase {
         XCTAssertTrue(manager.items.isEmpty)
     }
 
+    func testKeyboardCancelsAnActiveDownloadInTheMainSidebar() async throws {
+        let suite = "KeyboardDownload.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let manager = DownloadManager(defaults: defaults) { _ in folder.appendingPathComponent("Archive.zip") }
+        let model = AppModel(defaults: defaults, windowRegistry: BrowserWindowRegistry(downloads: manager), discoverTargets: { [] })
+        model.linkLibrary.setEnabled(true)
+        model.linkLibrary.setShowsSidebarSearch(true)
+        model.setPreviewWindowBehavior(.keepOpen)
+        let sidebar = SidebarWindowController(model: model, reduceMotion: { true })
+        let server = try PopupHTTPFixture()
+        let port = try await server.start()
+        defer {
+            sidebar.hide(animated: false)
+            manager.cancelAll()
+            model.closeAllWindows()
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: folder)
+            server.stop()
+        }
+        model.showPreview(url: URL(string: "http://127.0.0.1:\(port)/download-page")!)
+        try await waitUntil { model.previewSession.pageTitle == "Downloads fixture" }
+        let page = try XCTUnwrap(model.previewSession.webView)
+        _ = try await page.evaluateJavaScript("document.getElementById('slow').click();true")
+        try await waitUntil { manager.items.last?.state == .downloading }
+        let item = try XCTUnwrap(manager.items.last)
+        sidebar.showDownloads()
+        let window = try XCTUnwrap(sidebar.window)
+        let content = try XCTUnwrap(window.contentView)
+        let identifier = "sidebar-download-cancel-\(item.id.uuidString)"
+        try await waitUntil { window.isKeyWindow && self.accessibilityNode(in: content, identifier: identifier) != nil }
+        let cancel = try XCTUnwrap(accessibilityNode(in: content, identifier: identifier))
+        XCTAssertEqual(cancel.value(forKey: "accessibilityLabel") as? String, L("Cancel download of %@", item.filename))
+
+        func key(_ code: UInt16, _ characters: String) throws {
+            for type in [NSEvent.EventType.keyDown, .keyUp] {
+                let event = try XCTUnwrap(NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                    characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+                NSApp.sendEvent(event)
+            }
+        }
+        func focused() -> Bool {
+            guard let element = accessibilityNode(in: content, identifier: identifier),
+                  element.responds(to: NSSelectorFromString("isAccessibilityFocused"))
+                    || element.responds(to: NSSelectorFromString("accessibilityFocused")) else { return false }
+            return element.value(forKey: "accessibilityFocused") as? Bool == true
+        }
+        for _ in 0..<6 where !focused() {
+            try key(48, "\t")
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        XCTAssertTrue(focused(), "Tab reaches the download's cancel button")
+        try key(49, " ")
+        try await waitUntil { item.state == .cancelled }
+        XCTAssertFalse(sidebar.editor.isSearchVisible)
+    }
+
     func testDownloadSurvivesClosingItsPrivatePageAndReleasesCookiesAfterFinishing() async throws {
         let server = try PopupHTTPFixture()
         let port = try await server.start()
@@ -4308,15 +5280,34 @@ final class WebPopupTests: XCTestCase {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: folder) }
         let manager = DownloadManager { name in folder.appendingPathComponent(name) }
-        let page = DownloadTestPage(manager: manager, url: URL(string: "http://127.0.0.1:\(port)/download-page")!)
-        defer { page.close(); manager.cancelAll() }
-        try await waitUntil { page.session.pageTitle == "Downloads fixture" }
-        let store = try XCTUnwrap(page.view?.configuration.websiteDataStore)
+        let suite = "DownloadWindowLifetime.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let blocker = AdBlockService(defaults: defaults, automaticUpdates: false)
+        let model = AppModel(defaults: defaults, windowRegistry: BrowserWindowRegistry(downloads: manager),
+                             adBlockService: blocker, discoverTargets: { [] })
+        model.setPreviewWindowBehavior(.keepOpen)
+        defer { model.closeAllWindows(); manager.cancelAll(); defaults.removePersistentDomain(forName: suite) }
+        model.showPreview(url: URL(string: "http://127.0.0.1:\(port)/site")!)
+        try await waitUntil { model.previewSession.pageTitle == "Original site" }
+        _ = try await model.previewSession.webView?.evaluateJavaScript("window.open('/download-page', 'download-lifetime'); true")
+        try await waitUntil { model.windowRegistry.activeSessions.contains { $0.pageTitle == "Downloads fixture" } }
+        let downloadID: UUID
+        let store: WKWebsiteDataStore
+        do {
+            let downloadSession = try XCTUnwrap(model.windowRegistry.activeSessions.first { $0.pageTitle == "Downloads fixture" })
+            downloadID = downloadSession.windowID
+            store = try XCTUnwrap(downloadSession.webView?.configuration.websiteDataStore)
+        }
+        XCTAssertTrue(store === model.previewSession.websiteDataStore)
         let cookie = HTTPCookie(properties: [.domain: "127.0.0.1", .path: "/", .name: "login", .value: "fixture"])!
         await store.httpCookieStore.setCookie(cookie)
-        _ = try await page.view?.evaluateJavaScript("document.getElementById('slow').click();true")
+        _ = try await model.windowRegistry.activeSessions.first { $0.windowID == downloadID }?
+            .webView?.evaluateJavaScript("document.getElementById('slow').click();true")
         try await waitUntil { manager.items.last?.received ?? 0 > 0 && manager.items.last?.state == .downloading }
-        page.close()
+        model.windowRegistry.close(model.previewSession.windowID)
+        XCTAssertTrue(model.windowRegistry.activeSessions.contains { $0.windowID == downloadID })
+        model.windowRegistry.close(downloadID)
+        XCTAssertTrue(model.windowRegistry.activeSessions.isEmpty)
         let liveCookies = await store.httpCookieStore.allCookies()
         XCTAssertTrue(liveCookies.contains { $0.name == "login" })
         XCTAssertTrue(manager.hasActiveDownloads)
@@ -4743,7 +5734,7 @@ final class WebUploadTests: XCTestCase {
         defer { page.close() }
         try await waitUntil { (try? await page.view.evaluateJavaScript("document.title")) as? String == "Upload fixture" }
         var opened: [URL] = []
-        page.coordinator.openExternalURL = { opened.append($0) }
+        page.coordinator.openExternalURL = { url, _ in opened.append(url) }
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("local-\(UUID()).txt")
         try Data("local file".utf8).write(to: file)
         defer { try? FileManager.default.removeItem(at: file) }
@@ -4754,6 +5745,39 @@ final class WebUploadTests: XCTestCase {
         XCTAssertEqual(probe.localFileDecision, .cancel)
         XCTAssertTrue(opened.isEmpty)
         XCTAssertNotEqual(page.view.url, file)
+    }
+
+    func testExternalAppLinkWaitsForConfirmation() async throws {
+        let mail = URL(string: "mailto:fixture@example.invalid")!
+        let app = try XCTUnwrap(NSWorkspace.shared.urlForApplication(toOpen: mail))
+        let server = try PopupHTTPFixture()
+        let port = try await server.start()
+        defer { server.stop() }
+        let page = UploadTestPage(url: URL(string: "http://127.0.0.1:\(port)/external-app-link")!)
+        defer { page.close() }
+        var opened: [(URL, URL)] = []
+        page.coordinator.openExternalURL = { opened.append(($0, $1)) }
+        try await waitUntil { (try? await page.view.evaluateJavaScript("document.title")) as? String == "External app fixture" }
+        NSApp.activate(ignoringOtherApps: true)
+        page.window.makeKeyAndOrderFront(nil)
+        let point = page.view.convert(NSPoint(x: 40, y: 40), to: nil)
+        for response in [NSApplication.ModalResponse.alertFirstButtonReturn, .alertSecondButtonReturn] {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: page.window.windowNumber,
+                    context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
+                page.window.sendEvent(event)
+            }
+            try await waitUntil { page.window.attachedSheet != nil }
+            XCTAssertTrue(opened.isEmpty)
+            let sheet = try XCTUnwrap(page.window.attachedSheet)
+            page.window.endSheet(sheet, returnCode: response)
+            try await waitUntil { page.window.attachedSheet == nil }
+        }
+        XCTAssertEqual(opened.count, 1)
+        XCTAssertEqual(opened.first?.0, mail)
+        XCTAssertEqual(opened.first?.1, app)
+        XCTAssertEqual(page.view.url?.path, "/external-app-link")
     }
 
     private func drop(_ urls: [URL], onto id: String, in view: WKWebView) async throws {
@@ -5014,6 +6038,40 @@ private final class AddressNavigationCapture: NSObject, WKNavigationDelegate {
 
 /// Local HTTP fixture: different origins for the site (127.0.0.1) and provider (localhost).
 /// Socket parsing and response work stay on a utility queue.
+final class BoundedHTTPTransferTests: XCTestCase {
+    func testAllowsBodyAtLimit() async throws {
+        let server = try PopupHTTPFixture()
+        let port = try await server.start()
+        defer { server.stop() }
+        let (data, response) = try await fetch("exact", port: port)
+        XCTAssertEqual(data, Data("1234".utf8))
+        XCTAssertEqual(response.statusCode, 200)
+    }
+
+    func testStopsOversizedResponseBeforeItFinishes() async throws {
+        let server = try PopupHTTPFixture()
+        let port = try await server.start()
+        defer { server.stop() }
+        for path in ["declared", "streamed"] {
+            do {
+                _ = try await fetch(path, port: port)
+                XCTFail("The \(path) response exceeded the limit")
+            } catch let error as BoundedHTTPTransfer.Failure {
+                XCTAssertEqual(error, .bodyTooLarge, path)
+            } catch {
+                XCTFail("\(path): \(error)")
+            }
+        }
+    }
+
+    private func fetch(_ path: String, port: UInt16) async throws -> (Data, HTTPURLResponse) {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForResource = 3
+        let url = URL(string: "http://127.0.0.1:\(port)/transfer-\(path)")!
+        return try await BoundedHTTPTransfer.fetch(URLRequest(url: url), configuration: configuration, limit: 4) { $0 == 200 }
+    }
+}
+
 private final class PopupHTTPFixture: @unchecked Sendable {
     static let picture = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")!
     private let listener: NWListener
@@ -5027,6 +6085,7 @@ private final class PopupHTTPFixture: @unchecked Sendable {
     var downloadRequests: [String] { lock.lock(); defer { lock.unlock() }; return receivedDownloadRequests }
     private var iconData: Data?
     private let conventionalIcon: Data?
+    private let iconOnlyOnBookmarkPage: Bool
     private var iconVersion = 1
     private var responsesNotModified = 0
     private var recoveryEnabled = false
@@ -5040,9 +6099,10 @@ private final class PopupHTTPFixture: @unchecked Sendable {
     var postCount: Int { lock.lock(); defer { lock.unlock() }; return receivedPosts }
     var postBody: String { lock.lock(); defer { lock.unlock() }; return receivedBody }
 
-    init(iconData: Data? = nil, conventionalIcon: Data? = nil) throws {
+    init(iconData: Data? = nil, conventionalIcon: Data? = nil, iconOnlyOnBookmarkPage: Bool = false) throws {
         self.iconData = iconData
         self.conventionalIcon = conventionalIcon
+        self.iconOnlyOnBookmarkPage = iconOnlyOnBookmarkPage
         listener = try NWListener(using: .tcp, on: .any)
     }
 
@@ -5103,7 +6163,9 @@ private final class PopupHTTPFixture: @unchecked Sendable {
         if let currentIcon {
             let isIcon = firstLine.hasPrefix("GET /custom-icon.png ")
             let isConventional = firstLine.hasPrefix("GET /favicon.ico ")
-            let payload = isIcon ? currentIcon : (isConventional && conventionalIcon != nil ? conventionalIcon! : Data("<link href='/custom-icon.png' rel='icon' sizes='256x256'>".utf8))
+            let declaresIcon = !iconOnlyOnBookmarkPage || firstLine.hasPrefix("GET /bookmark-icon-page ")
+            let html = declaresIcon ? "<title>Bookmark icon</title><link href='/custom-icon.png' rel='icon' sizes='256x256'>" : "<title>No page icon</title>"
+            let payload = isIcon ? currentIcon : (isConventional && conventionalIcon != nil ? conventionalIcon! : Data(html.utf8))
             let available = !isConventional || conventionalIcon != nil
             let etag = isIcon ? "\"icon-\(currentVersion)\"" : (isConventional ? "\"conventional-v1\"" : "\"html-v1\"")
             let unchanged = available && headers.contains("If-None-Match: \(etag)")
@@ -5120,10 +6182,33 @@ private final class PopupHTTPFixture: @unchecked Sendable {
             connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
             return
         }
+        if firstLine.hasPrefix("GET /transfer-") {
+            let path = firstLine.split(separator: " ")[1]
+            let response: String
+            switch path {
+            case "/transfer-declared": response = "Content-Length: 6\r\n\r\n12"
+            case "/transfer-streamed": response = "Transfer-Encoding: chunked\r\n\r\n3\r\n123\r\n3\r\n456\r\n"
+            default: response = "Content-Length: 4\r\n\r\n1234"
+            }
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Content-Type-Options: nosniff\r\n"
+            connection.send(content: Data((headers + response).utf8),
+                            completion: .contentProcessed { error in
+                if error != nil || path == "/transfer-exact" {
+                    connection.cancel()
+                } else {
+                    // Leave the oversized responses open until the client aborts.
+                    connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, _, _ in connection.cancel() }
+                }
+            })
+            return
+        }
         let status: String
         var extraHeaders = ""
         let html: String
-        if firstLine.hasPrefix("GET /translation-hebrew ") {
+        if firstLine.hasPrefix("GET /external-app-link ") {
+            status = "200 OK"
+            html = "<title>External app fixture</title><a style='display:block;padding:60px' href='mailto:fixture@example.invalid'>Email</a>"
+        } else if firstLine.hasPrefix("GET /translation-hebrew ") {
             status = "200 OK"
             html = """
             <!doctype html><html lang="he" dir="rtl"><meta charset="utf-8"><title>Hebrew translation fixture</title>
@@ -5132,6 +6217,10 @@ private final class PopupHTTPFixture: @unchecked Sendable {
         } else if firstLine.hasPrefix("GET /translation-next ") {
             status = "200 OK"
             html = "<html lang='en'><meta charset='utf-8'><title>Next translation page</title><p id='article'>The next English article describes beautiful mountains and forests for walking in the peaceful countryside.</p></html>"
+        } else if firstLine.hasPrefix("GET /account-fixture ") || firstLine.hasPrefix("GET /account-fixture/second ") {
+            status = "200 OK"
+            let account = firstLine.hasPrefix("GET /account-fixture/second ") ? "second" : "first"
+            html = "<title>Account \(account)</title><p>Account \(account)</p>"
         } else if firstLine.hasPrefix("GET /translation ") {
             status = "200 OK"
             html = """

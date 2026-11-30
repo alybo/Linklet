@@ -45,7 +45,42 @@ enum PreviewWindowAppearance {
 }
 
 final class PreviewWindow: NSWindow {
+    weak var previewSession: PreviewSession?
+
+    func prepareWebContentForFocus() {
+        acceptsMouseMovedEvents = true
+        guard let page = previewSession?.webView, page.window === self,
+              initialFirstResponder !== page else { return }
+        initialFirstResponder = page
+        makeFirstResponder(page)
+    }
+
+    func discardAfterClosing(controller: NSWindowController) {
+        previewSession = nil
+        delegate = nil
+        initialFirstResponder = nil
+        makeFirstResponder(nil)
+        // Detach before a new window can attach to the same preview session.
+        contentViewController = nil
+        // Finish AppKit's close event before releasing the controller's window.
+        DispatchQueue.main.async { [controller] in controller.window = nil }
+    }
+
+    static func dismissPanel(_ panel: NSWindow?, returningFocusTo preview: PreviewWindow?) {
+        guard let panel else { return }
+        let wasKey = panel.isKeyWindow
+        panel.orderOut(nil)
+        // An animated dismissal can finish after the user has chosen another app or window.
+        guard wasKey, NSApp.isActive, let preview, preview.isVisible, !preview.isMiniaturized,
+              NSApp.keyWindow == nil else { return }
+        preview.makeKeyAndOrderFront(nil)
+    }
+
     override func sendEvent(_ event: NSEvent) {
+        if let page = previewSession?.webView, page.window === self,
+           let coordinator = page.navigationDelegate as? WebPreview.Coordinator {
+            coordinator.handlePointerEvent(event, in: page)
+        }
         guard event.type == .keyDown,
               !event.isARepeat
         else {
@@ -97,6 +132,7 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
             defer: false
         )
         panel.title = "Linklet"
+        panel.previewSession = model.previewSession
         PreviewWindowAppearance.apply(to: panel)
         panel.level = model.keepsPreviewVisibleWhenInactive && model.keepsPreviewAboveOtherWindows
             ? .floating
@@ -104,7 +140,7 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
         panel.hidesOnDeactivate = !model.keepsPreviewVisibleWhenInactive
         super.init(window: panel)
         panel.delegate = self
-        geometry = WebsiteWindowGeometry(window: panel, service: model.windowGeometry)
+        geometry = WebsiteWindowGeometry(window: panel, service: model.windowGeometry, registry: model.windowRegistry)
         model.previewSession.onWindowURLCommitted = { [weak self] url in self?.geometry.committed(url) }
         Publishers.CombineLatest(model.previewSession.$pageTitle, model.previewSession.$currentURL)
             .map { pageTitle, url in
@@ -171,6 +207,8 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
         prepare()
         // Become a regular app before activation so macOS records this open as
         // the latest Command-Tab activity rather than appending us to the end.
+        let startsFromMenuBar = NSApp.activationPolicy() == .accessory && !NSApp.isActive
+        let previousFrontmost = startsFromMenuBar ? NSWorkspace.shared.frontmostApplication?.processIdentifier : nil
         model.makeAppVisibleInDock()
         if !window.isVisible {
             window.setContentSize(Self.initialContentSize)
@@ -179,20 +217,32 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
             let screen = reference.flatMap { frame in
                 NSScreen.screens.first { $0.frame.contains(NSPoint(x: frame.midX, y: frame.midY)) }
             } ?? PreviewWindowAppearance.screenAtPointer
-            if !geometry.begin(at: initialURL, fallbackScreen: screen) {
+            let restored = geometry.begin(at: initialURL, fallbackScreen: screen)
+            if !restored {
                 PreviewWindowAppearance.place(window, on: screen, after: reference)
             }
+            geometry.placeForPresentation(restored: restored)
         } else { _ = geometry.begin(at: initialURL) }
         load()
         window.contentView?.layoutSubtreeIfNeeded()
-        showWindow(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        (window as? PreviewWindow)?.prepareWebContentForFocus()
+        model.windowRegistry.register(window, session: model.previewSession, geometry: geometry)
         window.makeKeyAndOrderFront(nil)
-        if let page = model.previewSession.webView, page.window === window {
-            window.makeFirstResponder(page)
-        }
-        model.windowRegistry.register(window, session: model.previewSession)
+        NSApp.activate(ignoringOtherApps: true)
         model.updateDockVisibilitySoon()
+
+        if startsFromMenuBar, !NSApp.isActive {
+            // The first window can be ordered before WindowServer applies the
+            // app's switch from accessory to regular. Retry once after layout.
+            DispatchQueue.main.async { [weak window] in
+                guard let window, window.isVisible, !NSApp.isActive,
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == previousFrontmost,
+                      NSApp.orderedWindows.first(where: { $0 is PreviewWindow && $0.isVisible }) === window
+                else { return }
+                NSRunningApplication.current.activate(options: [.activateIgnoringOtherApps])
+                window.makeKeyAndOrderFront(nil)
+            }
+        }
     }
 
     func windowDidMove(_ notification: Notification) {
@@ -204,7 +254,11 @@ final class PreviewWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        guard let panel = notification.object as? PreviewWindow else { return }
         geometry.save()
-        model.previewDidEnd()
+        let owner = model
+        owner.windowRegistry.unregister(owner.previewSession.windowID)
+        owner.previewWindowDidClose(self)
+        panel.discardAfterClosing(controller: self)
     }
 }

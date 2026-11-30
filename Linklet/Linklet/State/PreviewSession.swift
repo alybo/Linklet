@@ -63,7 +63,7 @@ final class PreviewSession: ObservableObject {
     var onOpenSettings: (() -> Void)?
     var onContinueInBrowser: (() -> Void)?
     var onPageFinished: ((URL, String) -> Void)?
-    var onSiteLoaded: ((URL) -> Void)?
+    weak var siteIconSettings: SearchSettings?
     var onWindowDocumentFinished: ((URL) -> Void)?
     var onWindowURLResolved: ((URL) -> Void)?
     var onWindowURLCommitted: ((URL) -> Void)?
@@ -115,16 +115,18 @@ final class PreviewSession: ObservableObject {
 
     func endSession(resetTemporaryData: Bool = true) {
         finishHistoryEntry()
-        if let webView { PreviewPageStateBridge.shared.detach(webView) }
-        if let webView { siteData.mediaPermissions.detach(webView) }
+        if let webView {
+            (webView.navigationDelegate as? WebPreview.Coordinator)?.stopObserving()
+            PreviewPageStateBridge.shared.detach(webView)
+            siteData.mediaPermissions.detach(webView)
+        }
         pageFind.detach()
         pageTranslation.detach()
         requestGeneration = UUID()
         let wasActive = isActive
-        webView?.stopLoading()
         webView?.navigationDelegate = nil
         webView?.uiDelegate = nil
-        webView?.loadHTMLString("", baseURL: nil)
+        webView?.stopLoading()
         webView = nil
         pageZoom = 1
         pendingURL = nil
@@ -157,6 +159,9 @@ final class PreviewSession: ObservableObject {
         if wasActive {
             oldStore.finish(windowID, clearWhenUnused: clearsPrivateData)
             siteData.previewSessionDidEnd()
+            if resetTemporaryData, !windowRegistry.isClosingAll || !windowRegistry.hasWindows {
+                history?.flushHistory()
+            }
         }
     }
 
@@ -185,7 +190,7 @@ final class PreviewSession: ObservableObject {
         pageFailure = nil
     }
 
-    func attach(_ webView: WKWebView) {
+    func attach(_ webView: WKWebView, startsNavigation: Bool = true) {
         self.webView = webView
         adBlockService.attach(to: webView.configuration.userContentController)
         siteData.mediaPermissions.attach(webView, session: self)
@@ -193,6 +198,11 @@ final class PreviewSession: ObservableObject {
         webView.pageZoom = pageZoom
         pageFind.attach(webView)
         pageTranslation.attach(webView)
+        if startsNavigation { startPendingNavigation(in: webView) }
+    }
+
+    func startPendingNavigation(in webView: WKWebView) {
+        guard self.webView === webView else { return }
         if isWelcome {
             webView.loadHTMLString(Self.welcomeHTML, baseURL: nil)
         } else if let pendingURL {
@@ -211,10 +221,10 @@ final class PreviewSession: ObservableObject {
             return
         }
         let generation = requestGeneration
-        Task { @MainActor [weak self, weak webView] in
-            guard let self, let webView else { return }
+        Task { @MainActor [weak self, weak webView, adBlockService] in
             await adBlockService.prepareIfEnabled()
-            guard self.webView === webView, !isWelcome, requestGeneration == generation, requestedURL == url else { return }
+            guard let self, let webView, self.webView === webView, !self.isWelcome,
+                  self.requestGeneration == generation, self.requestedURL == url else { return }
             adBlockService.attach(to: webView.configuration.userContentController)
             webView.load(URLRequest(url: url))
         }
@@ -422,11 +432,36 @@ final class PreviewSession: ObservableObject {
         welcomeDidFinish()
         if !isWelcome, let url = view.url, URLPolicy.canPreview(url) {
             onWindowDocumentFinished?(url)
-            onSiteLoaded?(url)
+            reportSiteIcon(in: view, url: url)
         }
         guard !isWelcome, shouldRecordInitialTitle, let originalURL else { return }
         shouldRecordInitialTitle = false
         onPageFinished?(originalURL, view.title ?? "")
+    }
+
+    private func reportSiteIcon(in view: WKWebView, url: URL) {
+        guard let settings = siteIconSettings,
+              let bookmark = settings.bookmarkIconTarget(for: url, incomingURL: shouldRecordInitialTitle ? originalURL : nil)
+        else { return }
+        let generation = requestGeneration
+        Task { [weak self, weak view, weak settings] in
+            guard let view else { return }
+            let links = (try? await view.callAsyncJavaScript("""
+                const links = document.querySelectorAll('link[rel~="icon" i][href], link[rel~="apple-touch-icon" i][href]');
+                return Array.prototype.slice.call(links, 0, 64).map(link => ({
+                    href: link.href,
+                    size: Math.max(link.sizes.value.includes('any') ? 128 : 0,
+                        ...Array.prototype.slice.call(link.sizes, 0, 16).map(size => parseInt(size, 10) || 0))
+                })).filter(link => link.href.length <= 4096).sort((left, right) => right.size - left.size)
+                    .slice(0, 8).map(link => link.href)
+                """, in: nil, contentWorld: .defaultClient)) as? [String] ?? []
+            guard self?.webView === view, self?.requestGeneration == generation,
+                  view.url == url, !view.isLoading else { return }
+            if let settings {
+                let icons = links.compactMap { URL(string: $0) }
+                Task { await settings.ensureIcon(for: bookmark, refresh: true, pageIcons: icons) }
+            }
+        }
     }
 
     func navigationDidCommit(in webView: WKWebView) {
@@ -616,7 +651,7 @@ final class PreviewSession: ObservableObject {
             historyRevision = history?.historyRevision
             PreviewPageStateBridge.shared.capture(in: webView)
         }
-        if let url = lastCommittedURL, url == nextURL, !isWelcome {
+        if let url = lastCommittedURL, url == nextURL, lastCommittedTitle != nextTitle {
             lastCommittedTitle = nextTitle
             history?.updateTitle(nextTitle, for: url)
         }

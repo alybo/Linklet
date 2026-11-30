@@ -15,13 +15,15 @@ struct SidebarRevealSurface<Content: View>: View {
     @Environment(\.accessibilityReduceTransparency) private var systemReduceTransparency
     let appearance: SidebarAppearance
     private let reduceTransparency: Bool?
+    private let anchorsContent: Bool
     let content: Content
 
     init(reveal: SidebarRevealState, appearance: SidebarAppearance = .black,
-         reduceTransparency: Bool? = nil, @ViewBuilder content: () -> Content) {
+         reduceTransparency: Bool? = nil, anchorsContent: Bool = false, @ViewBuilder content: () -> Content) {
         self.reveal = reveal
         self.appearance = appearance
         self.reduceTransparency = reduceTransparency
+        self.anchorsContent = anchorsContent
         self.content = content()
     }
 
@@ -34,7 +36,7 @@ struct SidebarRevealSurface<Content: View>: View {
             let glass = appearance == .glass && SidebarAppearance.supportsGlass && !(reduceTransparency ?? systemReduceTransparency)
             content
                 .frame(width: geometry.size.width, height: geometry.size.height)
-                .offset(x: width - geometry.size.width)
+                .offset(x: anchorsContent ? 0 : width - geometry.size.width)
                 .background {
                     if glass {
                         SidebarGlassSurface(contour: contour, revealedWidth: width)
@@ -57,7 +59,7 @@ private struct SidebarGlassSurface: View {
     var body: some View {
         if #available(macOS 26.0, *) {
             GeometryReader { geometry in
-                let radius = min(24, geometry.size.height / 4)
+                let radius = SidebarContour.cornerRadius(forHeight: geometry.size.height)
                 let extensionWidth: CGFloat = 48
                 ZStack(alignment: .topLeading) {
                     ScreenEdgeSmokeTint(layer: .backing)
@@ -169,11 +171,12 @@ struct SidebarPanelSurface: View {
     let reveal: SidebarRevealState
     let editor: SidebarEditorState
     let dismiss: () -> Void
+    let activateWindow: (UUID) -> Void
     var closeWindow: ((UUID) -> Void)? = nil
 
     var body: some View {
         SidebarRevealSurface(reveal: reveal, appearance: library.sidebarAppearance) {
-            SidebarView(model: model, dismiss: dismiss, editor: editor, closeWindow: closeWindow)
+            SidebarView(model: model, dismiss: dismiss, editor: editor, activateWindow: activateWindow, closeWindow: closeWindow)
         }
     }
 }
@@ -230,9 +233,11 @@ struct SidebarView: View {
     @ObservedObject private var downloads: DownloadManager
     let dismiss: () -> Void
     @ObservedObject var editor: SidebarEditorState
+    let activateWindow: (UUID) -> Void
     let closeWindow: ((UUID) -> Void)?
 
-    init(model: AppModel, dismiss: @escaping () -> Void, editor: SidebarEditorState, closeWindow: ((UUID) -> Void)? = nil) {
+    init(model: AppModel, dismiss: @escaping () -> Void, editor: SidebarEditorState,
+         activateWindow: @escaping (UUID) -> Void, closeWindow: ((UUID) -> Void)? = nil) {
         self.model = model
         self.library = model.linkLibrary
         self.settings = model.searchSettings
@@ -240,14 +245,11 @@ struct SidebarView: View {
         self.downloads = model.downloads
         self.dismiss = dismiss
         self.editor = editor
+        self.activateWindow = activateWindow
         self.closeWindow = closeWindow
     }
 
     private var query: String { library.showsSidebarSearch ? editor.query.trimmingCharacters(in: .whitespacesAndNewlines) : "" }
-    private var sections: [SidebarSection] {
-        if library.separatesSections, let section = editor.activeSection { return [section] }
-        return library.sectionOrder
-    }
     var matchingWindows: [BrowserWindowInfo] {
         windows.windows.filter { LinkLibrary.matches(query, in: $0.title, $0.url?.absoluteString ?? "") }
     }
@@ -304,7 +306,7 @@ struct SidebarView: View {
                         .padding(SidebarLayout.inset)
                     } else {
                         LazyVStack(alignment: .leading, spacing: layout.rowGap) {
-                            ForEach(sections) { section in sidebarSection(section) }
+                            ForEach(library.sectionOrder) { section in sidebarSection(section) }
                         }.padding(SidebarLayout.inset)
                     }
                 }.id(editor.presentation?.id)
@@ -319,25 +321,26 @@ struct SidebarView: View {
             if downloads.isHistoryClearPending {
                 ClearHistoryPrompt(title: L("Clear download history?"),
                     detail: L("Downloaded files will remain on disk. Active downloads will continue."),
-                    cancel: downloads.cancelHistoryClear, confirm: downloads.confirmHistoryClear)
-                    .accessibilityIdentifier("sidebar-download-history-confirmation")
+                    cancel: downloads.cancelHistoryClear, confirm: downloads.confirmHistoryClear,
+                    confirmIdentifier: "sidebar-download-history-confirmation")
                     .padding(.horizontal, SidebarLayout.inset).padding(.bottom, 12)
             }
             HStack {
-                Button { dismiss(); model.showSettings(page: .windows) } label: {
+                Button { dismiss(); model.showSettings(page: .sidebar) } label: {
                     Image(systemName: "gearshape").font(.system(size: layout.footerIconSize))
                         .frame(width: 28, height: 28).contentShape(Rectangle())
                 }.help(L("Settings…")).accessibilityLabel(L("Settings…"))
                 Spacer()
-                Button { dismiss(); model.toggleSearch() } label: {
-                    Image(systemName: "magnifyingglass").font(.system(size: layout.footerIconSize))
-                        .frame(width: 28, height: 28).contentShape(Rectangle())
+                if settings.isEnabled {
+                    Button { dismiss(); model.toggleSearch() } label: {
+                        Image(systemName: "magnifyingglass").font(.system(size: layout.footerIconSize))
+                            .frame(width: 28, height: 28).contentShape(Rectangle())
+                    }
+                    .help(L("Quick Search")).accessibilityLabel(L("Quick Search"))
                 }
-                    .help(L("Quick Search"))
             }.buttonStyle(.plain).padding(16)
         }
-        .padding(.vertical, 24)
-        .padding(.leading, library.separatesSections ? 30 : 0)
+        .padding(.vertical, SidebarLayout.verticalInset)
         .font(layout.labelFont)
         .foregroundStyle(.white)
         .preferredColorScheme(.dark)
@@ -356,20 +359,20 @@ struct SidebarView: View {
     private func sidebarSection(_ section: SidebarSection) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             SidebarSectionHeader(section: section, layout: layout,
-                expanded: editor.activeSection == section || !query.isEmpty || library.expandedSections.contains(section),
+                expanded: !query.isEmpty || library.expandedSections.contains(section),
                 count: section == .open ? windows.windows.count : section == .downloads ? downloads.activeCount : 0,
-                toggle: { if editor.activeSection != section { library.toggleSection(section) } },
+                toggle: { library.toggleSection(section) },
                 addBookmark: section == .bookmarks ? { editor.showBookmark() } : nil,
                 clearDownloads: section == .downloads && downloads.hasHistory
                     ? { library.cancelHistoryClear(); downloads.requestHistoryClear() } : nil)
-            .padding(.leading, -8)
+            .padding(.leading, -SidebarLayout.sectionHeaderOutdent)
             .onDrag {
                 draggedSection = section
                 return NSItemProvider(object: "linklet-sidebar-section:\(section.rawValue)" as NSString)
             }
             .contextMenu {
                 if section == .open {
-                    Button(L("Restore closed window")) { dismiss(); model.restoreClosedWindow() }
+                    Button(L("Restore closed window")) { model.restoreClosedWindow() }
                         .disabled(windows.closedWindows.isEmpty)
                     Divider()
                 }
@@ -383,7 +386,7 @@ struct SidebarView: View {
                 Button(L("Move down")) { library.moveSection(section, before: nil) }
                     .disabled(library.sectionOrder.last == section)
             }
-            SidebarCollapsibleContent(expanded: editor.activeSection == section || !query.isEmpty || library.expandedSections.contains(section)) {
+            SidebarCollapsibleContent(expanded: !query.isEmpty || library.expandedSections.contains(section)) {
                 switch section {
                 case .open: openContents
                 case .bookmarks: bookmarkContents
@@ -440,7 +443,7 @@ struct SidebarView: View {
         VStack(alignment: .leading, spacing: layout.rowGap) {
             ForEach(matchingWindows) { window in
                 SidebarOpenWindowRow(window: window, settings: settings, layout: layout,
-                    activate: { dismiss(); windows.activate(window.id) },
+                    activate: { activateWindow(window.id) },
                     close: {
                         if let closeWindow { closeWindow(window.id) }
                         else { windows.closeFromSidebar(window.id) }
@@ -456,7 +459,7 @@ struct SidebarView: View {
     private var recentContents: some View {
         VStack(alignment: .leading, spacing: layout.rowGap) {
             ForEach(matchingRecentLinks) { link in
-                Button { dismiss(); model.showRecentLink(link) } label: {
+                Button { model.showRecentLink(link) } label: {
                     linkLabel(title: link.title, address: link.address)
                 }.buttonStyle(.plain)
                 .accessibilityIdentifier("sidebar-recent-\(link.id.uuidString)")
@@ -476,7 +479,7 @@ struct SidebarView: View {
         }.padding(.top, layout.rowGap)
     }
 
-    private func open(_ url: URL) { dismiss(); model.showPreview(url: url) }
+    private func open(_ url: URL) { model.showPreview(url: url) }
 
     private func emptyMessage(_ key: String) -> some View {
         Text(L(key))
@@ -804,12 +807,7 @@ private struct SidebarSectionHeader: View {
     var body: some View {
         Button(action: toggle) {
             HStack(spacing: layout.iconGap) {
-                Image(systemName: section.symbol)
-                    .font(.system(size: layout.sectionIconSize, weight: .medium))
-                    .frame(width: layout.iconSize)
-                    .accessibilityHidden(true)
-                Text(section.title).font(layout.sectionFont).lineLimit(1)
-                if count > 0 { Text("\(count)").font(layout.sectionFont) }
+                SidebarSectionLabel(section: section, layout: layout, count: count)
                 Spacer(minLength: hasAction ? 28 : 0)
                 SidebarDisclosure(expanded: expanded)
                     .opacity(showsControls ? 1 : 0)
@@ -849,48 +847,134 @@ private struct SidebarSectionHeader: View {
     }
 }
 
-private struct DownloadSidebarRow: View {
-    @ObservedObject var item: DownloadItem
-    @ObservedObject var manager: DownloadManager
+struct SidebarSectionLabel: View {
+    let section: SidebarSection
     let layout: SidebarMetrics
+    let count: Int
+    var titleOpacity: Double = 1
+
+    var body: some View {
+        HStack(spacing: layout.iconGap) {
+            Image(systemName: section.symbol)
+                .font(.system(size: layout.sectionIconSize, weight: .medium))
+                .frame(width: layout.iconSize)
+                .accessibilityHidden(true)
+            Text(section.title).font(layout.sectionFont).lineLimit(1)
+                .opacity(titleOpacity)
+            if count > 0 { Text("\(count)").font(layout.sectionFont) }
+        }
+        .foregroundStyle(SidebarLayout.groupColor)
+    }
+}
+
+struct SidebarDownloadIcon: View {
+    @ObservedObject var item: DownloadItem
+    let layout: SidebarMetrics
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var symbol: String {
         switch item.state {
-        case .choosing, .downloading: return "arrow.down.circle"
-        case .finishing, .finished: return DownloadItem.fileSymbol(for: item.filename)
+        case .choosing: return "arrow.down.circle"
+        case .downloading, .finishing, .finished: return DownloadItem.fileSymbol(for: item.filename)
         case .cancelled: return "xmark.circle"
         case .failed: return "exclamationmark.triangle"
         }
     }
 
     var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: layout.iconSize * 0.8))
+            .frame(width: layout.iconSize, height: layout.iconSize)
+            .overlay {
+                if item.isTransferring {
+                    let diameter = layout.iconSize + 6
+                    ZStack {
+                        Circle().stroke(.white.opacity(0.22), lineWidth: 1.5)
+                        if let fraction = item.fraction {
+                            arc(fraction)
+                        } else if reduceMotion {
+                            arc(0.26)
+                        } else {
+                            TimelineView(.animation(minimumInterval: 1 / 24)) { context in
+                                let phase = context.date.timeIntervalSinceReferenceDate
+                                    .truncatingRemainder(dividingBy: 1.2) / 1.2
+                                arc(0.26).rotationEffect(.degrees(phase * 360))
+                            }
+                        }
+                    }
+                    .frame(width: diameter, height: diameter)
+                    .allowsHitTesting(false)
+                }
+            }
+            .foregroundStyle(.white)
+            .accessibilityHidden(true)
+    }
+
+    private func arc(_ fraction: Double) -> some View {
+        Circle().trim(from: 0, to: fraction)
+            .stroke(.white, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+            .rotationEffect(.degrees(-90))
+    }
+}
+
+struct SidebarCancelDownloadButton: View {
+    static let size: CGFloat = 20
+    let filename: String
+    let cancel: () -> Void
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        Button(action: cancel) {
+            Image(systemName: "xmark").font(.system(size: 10))
+                .frame(width: Self.size, height: Self.size)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusable()
+        .focused($isFocused)
+        .onKeyPress(.space) {
+            cancel()
+            return .handled
+        }
+        .overlay {
+            if isFocused {
+                RoundedRectangle(cornerRadius: 5).strokeBorder(.white, lineWidth: 2)
+                    .allowsHitTesting(false)
+            }
+        }
+        .help(L("Cancel download"))
+        .accessibilityLabel(L("Cancel download of %@", filename))
+    }
+}
+
+private struct DownloadSidebarRow: View {
+    @ObservedObject var item: DownloadItem
+    @ObservedObject var manager: DownloadManager
+    let layout: SidebarMetrics
+
+    var body: some View {
         HStack(spacing: layout.iconGap) {
             Button { manager.reveal(item) } label: {
                 HStack(spacing: layout.iconGap) {
-                    Image(systemName: symbol).font(.system(size: layout.iconSize * 0.8))
-                        .foregroundStyle(.white)
-                        .frame(width: layout.iconSize, height: layout.iconSize)
+                    SidebarDownloadIcon(item: item, layout: layout)
                     Text(item.filename).font(layout.labelFont).lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 0)
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).disabled(item.state != .finished)
-                .accessibilityLabel("\(item.filename), \(item.status)")
+                .accessibilityLabel(item.filename)
+            if item.isTransferring, let percent = item.percentComplete {
+                Text(percent).font(layout.emptyFont.monospacedDigit())
+                    .foregroundStyle(SidebarLayout.groupColor)
+            }
             if item.canCancel {
-                Button { manager.cancel(item.id) } label: {
-                    Image(systemName: "xmark").font(.system(size: 10)).frame(width: 20, height: 20)
-                }.buttonStyle(.plain).help(L("Cancel download")).accessibilityLabel(L("Cancel download"))
+                SidebarCancelDownloadButton(filename: item.filename) { manager.cancel(item.id) }
+                    .accessibilityIdentifier("sidebar-download-cancel-\(item.id.uuidString)")
             }
         }
         .frame(height: layout.rowHeight)
-        .overlay(alignment: .bottom) {
-            if item.state == .downloading || item.state == .finishing {
-                Group {
-                    if let fraction = item.fraction { ProgressView(value: fraction).progressViewStyle(.linear) }
-                    else { ProgressView().progressViewStyle(.linear) }
-                }.tint(.white).frame(height: 2).allowsHitTesting(false)
-            }
-        }
         .help("\(item.filename)\n\(item.status)")
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("\(item.filename), \(item.status)")
         .accessibilityIdentifier("sidebar-download-\(item.id.uuidString)")
         .contextMenu {
             Text(item.status).disabled(true)
@@ -912,7 +996,6 @@ struct SidebarEditorPresentation: Identifiable {
 
 @MainActor
 final class SidebarEditorState: ObservableObject {
-    @Published var activeSection: SidebarSection?
     @Published var query = "" {
         didSet { if !query.isEmpty && !isSearchVisible { isSearchVisible = true } }
     }
@@ -1052,8 +1135,10 @@ private struct SidebarFolderEditor: View {
     }
 }
 
-private enum SidebarLayout {
+enum SidebarLayout {
     static let inset: CGFloat = 16
+    static let verticalInset: CGFloat = 24
+    static let sectionHeaderOutdent: CGFloat = 8
     static let groupColor = Color(red: 141 / 255, green: 141 / 255, blue: 141 / 255)
     static let linkColor = Color.white
     static let controlColor = Color.white
@@ -1177,76 +1262,31 @@ struct BookmarkEditor: View {
     }
 }
 
-struct SidebarSettingsSections: View {
-    @ObservedObject private var language = AppLanguage.shared
-    @ObservedObject var library: LinkLibrary
-    let show: () -> Void
-
-    var body: some View {
-        SettingsGroup(L("Sidebar")) {
-            SettingsToggle(L("Enable sidebar"), isOn: Binding(get: { library.isEnabled }, set: library.setEnabled))
-            if library.isEnabled {
-                if SidebarAppearance.supportsGlass {
-                    SettingsLabel(L("Appearance"), detail: L("Reduce Transparency uses the black appearance.")) {
-                        Picker(L("Appearance"), selection: Binding(get: { library.sidebarAppearance }, set: { appearance in
-                            DispatchQueue.main.async { library.setSidebarAppearance(appearance) }
-                        })) {
-                            ForEach(SidebarAppearance.allCases) { Text($0.title).tag($0) }
-                        }
-                        .pickerStyle(.segmented).labelsHidden().id(language.code).fixedSize()
-                        .accessibilityIdentifier("sidebar-appearance-picker")
-                    }
-                }
-                SettingsToggle(L("Show sidebar search"), isOn: Binding(get: { library.showsSidebarSearch }, set: library.setShowsSidebarSearch))
-                SettingsToggle(L("Separate by section"), detail: library.separatesSections
-                    ? L("Each section has a fixed edge tab and remembers its own width. Drag the right edge to resize.") : nil,
-                    isOn: Binding(get: { library.separatesSections }, set: library.setSeparatesSections))
-            }
-        }
-        if library.isEnabled {
-            SettingsGroup(L("Sidebar Activation")) {
-                SettingsLabel(L("Keyboard shortcut")) {
-                    HStack(spacing: 8) {
-                        Text("⌃⌥B").font(.system(.callout, design: .monospaced, weight: .medium))
-                            .padding(.horizontal, 8).padding(.vertical, 4)
-                            .background(.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 5))
-                        Button(L("Show sidebar"), action: show)
-                    }
-                }
-                if let error = library.shortcutError { Text(error).font(.caption).foregroundStyle(.red) }
-                SettingsToggle(L("Hide in full screen"), isOn: Binding(get: { library.hidesInFullScreen }, set: library.setHidesInFullScreen))
-                if !library.separatesSections {
-                    SettingsToggle(L("Show sidebar indicator"), isOn: Binding(get: { library.showsRevealIndicator }, set: library.setShowsRevealIndicator))
-                }
-                if !library.separatesSections && !library.showsRevealIndicator {
-                    SettingsLabel(L("Opening delay"), detail: L("Move the pointer to the left edge of the screen to see windows, bookmarks, and history.")) {
-                        HStack(spacing: 6) {
-                            Slider(value: Binding(get: { library.edgeOpenDelay }, set: library.setEdgeOpenDelay),
-                                   in: 0.1...2, step: 0.1) { Text(L("Opening delay")) }
-                                .labelsHidden().frame(width: 126)
-                            Text(library.edgeOpenDelay.formatted(.number.precision(.fractionLength(1))
-                                .locale(Locale(identifier: language.code))) + " " + L("s"))
-                                .font(.callout).monospacedDigit().foregroundStyle(.secondary)
-                                .frame(minWidth: 35, alignment: .trailing)
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 struct HistorySettingsSection: View {
-    @ObservedObject private var language = AppLanguage.shared
     @ObservedObject var library: LinkLibrary
     var body: some View {
-        SettingsGroup(L("History"), note: L(library.savesHistory
-            ? "History is kept on this Mac after you quit Linklet. Turning this off deletes saved history."
-            : "History is kept until you quit Linklet. This setting does not affect website sign-ins.")) {
-            SettingsToggle(L("Save browsing history"), isOn: Binding(get: { library.savesHistory }, set: library.setSavesHistory))
-            Button(L("Clear history"), action: library.requestHistoryClear).disabled(library.recentLinks.isEmpty)
-            if library.isHistoryClearPending { HistoryClearConfirmation(library: library) }
+        SettingsGroup(L("History"), note: library.historyMode.detail) {
+            SettingsPicker(L("Browsing history"), selection: Binding(
+                get: { library.historyMode }, set: library.requestHistoryMode
+            )) {
+                ForEach(BrowsingHistoryMode.allCases) { Text($0.title).tag($0) }
+            }
+            .accessibilityIdentifier("settings-history-mode")
+            .disabled(library.pendingHistoryMode != nil)
+            if let mode = library.pendingHistoryMode {
+                ClearHistoryPrompt(title: L("Change history mode?"),
+                    detail: L(mode == .session
+                        ? "Saved history will be removed from this Mac. These entries will remain until you quit Linklet."
+                        : "Your browsing history will be cleared. This cannot be undone."),
+                    cancel: library.cancelHistoryModeChange, confirm: library.confirmHistoryModeChange,
+                    confirmIdentifier: "settings-history-mode-confirm",
+                    confirmTitle: L("Change Mode"), cancelIdentifier: "settings-history-mode-cancel")
+            } else {
+                Button(L("Clear history"), action: library.requestHistoryClear).disabled(library.recentLinks.isEmpty)
+                if library.isHistoryClearPending { HistoryClearConfirmation(library: library) }
+            }
         }
+        .onDisappear { library.cancelHistoryModeChange() }
     }
 }
 
@@ -1291,11 +1331,16 @@ struct SidebarInsertionIndicator: View {
 struct SidebarContour: Shape {
     var revealProgress: CGFloat = 1
     var shoulderProgress: CGFloat = 1
+    static let cornerRadiusLimit: CGFloat = 24
+
+    static func cornerRadius(forHeight height: CGFloat) -> CGFloat {
+        min(cornerRadiusLimit, height / 4)
+    }
 
     func path(in r: CGRect) -> Path {
         let width = r.width * min(1, max(0, revealProgress))
         guard width > 0 else { return Path() }
-        let radius = min(24, r.height / 4)
+        let radius = Self.cornerRadius(forHeight: r.height)
         // Keep the right corners intact as the body is cropped against the screen edge.
         // Fillets only grow into the straight top/bottom edge, never across a right corner.
         let shoulderExtent = radius * min(1, max(0, shoulderProgress)) * min(1, max(0, (width - radius) / radius))
@@ -1344,6 +1389,9 @@ private struct ClearHistoryPrompt: View {
     let detail: String
     let cancel: () -> Void
     let confirm: () -> Void
+    var confirmIdentifier = "sidebar-recent-history-confirmation"
+    var confirmTitle = L("Clear history")
+    var cancelIdentifier = "sidebar-history-clear-cancel"
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Label(title, systemImage: "exclamationmark.triangle")
@@ -1351,8 +1399,11 @@ private struct ClearHistoryPrompt: View {
             Text(detail).font(.caption).foregroundStyle(.secondary)
             HStack {
                 Button(L("Cancel"), action: cancel)
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityIdentifier(cancelIdentifier)
                 Spacer()
-                Button(L("Clear history"), role: .destructive, action: confirm)
+                Button(confirmTitle, role: .destructive, action: confirm)
+                    .accessibilityIdentifier(confirmIdentifier)
             }.buttonStyle(.bordered).controlSize(.small)
         }.padding(12).background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
         .accessibilityElement(children: .contain)

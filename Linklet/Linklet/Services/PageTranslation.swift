@@ -79,7 +79,7 @@ final class PageTranslationController: ObservableObject {
     }
     func attach(_ view: WKWebView) {
         if webView === view { return }
-        detach()
+        if webView != nil { detach() }
         webView = view
         PageTranslationDOM.shared.attach(view, owner: self)
     }

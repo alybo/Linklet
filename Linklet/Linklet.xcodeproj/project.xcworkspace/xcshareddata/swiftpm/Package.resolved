@@ -1,5 +1,5 @@
 {
-  "originHash" : "d63a94cef70428c2074540cb792a922ce923d59ae526fcbb97cf7bb9f6a175b6",
+  "originHash" : "2f8500a095d2e9e3a11ca566105c8e63c5634ffbf9007a5c7b8bd1758d144c60",
   "pins" : [
     {
       "identity" : "punycodeswift",
@@ -15,7 +15,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/AdguardTeam/SafariConverterLib.git",
       "state" : {
-        "revision" : "10543ff46807c5b4cea9a4a9c7794924f7400e44"
+        "revision" : "175c4b8136d07567b1ea2ca007b1002981db807c"
       }
     },
     {

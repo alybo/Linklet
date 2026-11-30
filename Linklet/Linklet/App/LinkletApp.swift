@@ -67,16 +67,18 @@ final class LinkletMenuBarController: NSObject, NSMenuDelegate {
 
     private func buildMenu(clipboard: URL?) {
         menu.removeAllItems()
-        let search = item("Quick Search", symbol: "magnifyingglass", action: #selector(quickSearch), id: "search")
-        if let shortcut = model.searchSettings.shortcut {
-            search.keyEquivalent = shortcut.keyLabel == "Space" ? " " : shortcut.keyLabel.lowercased()
-            var mask: NSEvent.ModifierFlags = []
-            for (carbon, flag) in [(cmdKey, NSEvent.ModifierFlags.command), (controlKey, .control), (optionKey, .option), (shiftKey, .shift)] {
-                if shortcut.modifiers & UInt32(carbon) != 0 { mask.insert(flag) }
+        if model.searchSettings.isEnabled {
+            let search = item("Quick Search", symbol: "magnifyingglass", action: #selector(quickSearch), id: "search")
+            if let shortcut = model.searchSettings.shortcut {
+                search.keyEquivalent = shortcut.keyLabel == "Space" ? " " : shortcut.keyLabel.lowercased()
+                var mask: NSEvent.ModifierFlags = []
+                for (carbon, flag) in [(cmdKey, NSEvent.ModifierFlags.command), (controlKey, .control), (optionKey, .option), (shiftKey, .shift)] {
+                    if shortcut.modifiers & UInt32(carbon) != 0 { mask.insert(flag) }
+                }
+                search.keyEquivalentModifierMask = mask
             }
-            search.keyEquivalentModifierMask = mask
+            menu.addItem(search)
         }
-        menu.addItem(search)
         let paste = item("Open Link from Clipboard", symbol: "doc.on.clipboard", action: #selector(openClipboard(_:)), id: "clipboard")
         paste.representedObject = clipboard
         paste.isEnabled = clipboard != nil
@@ -146,7 +148,7 @@ final class LinkletMenuBarController: NSObject, NSMenuDelegate {
         else { model.showSidebar() }
     }
     @objc private func activateWindow(_ sender: NSMenuItem) {
-        if let id = sender.representedObject as? UUID { model.windowRegistry.activate(id) }
+        if let id = sender.representedObject as? UUID { model.activatePreviewWindow(id) }
     }
     @objc private func showDownloads() { model.showDownloads() }
     @objc private func settings() { model.showSettings() }
@@ -228,8 +230,6 @@ final class AppLanguage: ObservableObject {
         "Browser order": "Порядок браузеров",
         "Back": "Назад",
         "Skip": "Пропустить",
-        "Windows & Sidebar": "Окна и панель",
-        "Search & Browsers": "Поиск и браузеры",
         "Privacy": "Приватность",
         "About Linklet": "О Linklet",
         "Support": "Поддержка",
@@ -239,41 +239,70 @@ final class AppLanguage: ObservableObject {
         "Launch at login": "Запускать при входе в macOS",
         "Same as macOS": "Как в macOS",
         "Getting Started": "Знакомство",
+        "Choose Linklet mode…": "Выбрать режим Linklet…",
+        "Custom settings": "Свои настройки",
+        "Apply Mode": "Применить режим",
         "How to Use Linklet": "Как пользоваться Linklet",
         "Opening links, search, and the sidebar.": "Открытие ссылок, поиск и боковая панель.",
         "Window mode": "Режим окон",
         "Single window": "Одно окно",
         "Multiple windows": "Несколько окон",
         "Windows": "Окна",
+        "Preview Windows": "Окна просмотра",
+        "When switching to another app": "При переключении на другое приложение",
         "Each new link opens in a separate window.": "Каждая новая ссылка открывается в отдельном окне.",
         "New links replace the page in a single window.": "Новые ссылки заменяют страницу в одном окне.",
-        "When switching between apps.": "При переключении между приложениями.",
         "Default browser": "Браузер по умолчанию",
         "Default": "По умолчанию",
         "Make Default…": "Использовать по умолчанию…",
+        "Make Linklet Default…": "Назначить Linklet…",
+        "Open links from other apps in Linklet.": "Открывать ссылки из других приложений в Linklet",
         "Links open in Linklet.": "Ссылки открываются в Linklet.",
         "Links will open in Linklet.": "Ссылки будут открываться в Linklet.",
         "Enable sidebar": "Включить боковую панель",
+        "Windows, bookmarks, history, and downloads at the left edge of the screen.": "Окна, закладки, история и загрузки у левого края экрана.",
+        "Display": "Отображение",
         "Open sidebar": "Открыть боковую панель",
-        "Hide in full screen": "Скрывать в полноэкранном режиме",
+        "Full Screen": "Полноэкранный режим",
+        "Hide panels in full screen": "Скрывать панели в полноэкранном режиме",
+        "Hides the sidebar, the download indicator, and Quick Search from the notch over full-screen apps.": "Скрывает боковую панель, индикатор загрузок и быстрый поиск из чёлки поверх полноэкранных приложений.",
         "Move the pointer to the left edge of the screen to see windows, bookmarks, and history.": "Наведите указатель на левый край экрана, чтобы открыть окна, закладки и историю.",
         "Advanced settings": "Дополнительные настройки",
-        "Separate by section": "Разделять по разделам",
-        "Show sidebar search": "Показывать поиск в панели",
         "Search sidebar": "Поиск в панели",
+        "Search within the sidebar": "Поиск внутри панели",
+        "Search as you type": "Поиск при вводе",
+        "Open the sidebar with ⌃⌥B and start typing to filter its items.": "Откройте панель сочетанием ⌃⌥B и начните печатать, чтобы отфильтровать её содержимое.",
         "Clear search": "Очистить поиск",
         "No results.": "Ничего не найдено.",
         "Restore closed window": "Восстановить закрытое окно",
         "Copy download link": "Скопировать ссылку на загрузку",
-        "Each section has a fixed edge tab and remembers its own width. Drag the right edge to resize.": "У каждого раздела своё место у края экрана и своя ширина. Потяните за правый край панели, чтобы изменить её.",
-        "Show sidebar indicator": "Показывать индикатор панели",
         "Opening delay": "Задержка открытия",
+        "Show tab at the screen edge": "Показывать ярлык у края",
+        "Applies when pointing at the left edge of the screen.": "Срабатывает при наведении на левый край.",
+        "Panel Activation": "Открытие панели",
         "s": "с",
         "History": "История",
+        "Browsing history": "История посещений",
+        "Don't record": "Не записывать",
+        "Until quitting Linklet": "До выхода из Linklet",
+        "Keep on this Mac": "Сохранять на этом Mac",
+        "Change history mode?": "Изменить режим истории?",
+        "Change Mode": "Изменить режим",
+        "Saved history will be removed from this Mac. These entries will remain until you quit Linklet.": "Сохранённая история будет удалена с этого Mac. Записи останутся доступны до выхода из Linklet.",
+        "Your browsing history will be cleared. This cannot be undone.": "История просмотров будет очищена. Это действие нельзя отменить.",
+        "Linklet does not record visited pages.": "Linklet не записывает посещённые страницы.",
         "Save browsing history": "Сохранять историю посещений",
         "History is kept on this Mac after you quit Linklet. Turning this off deletes saved history.": "История сохраняется на этом Mac после выхода из Linklet. При выключении сохранённая история удаляется.",
         "History is kept until you quit Linklet. This setting does not affect website sign-ins.": "История хранится до выхода из Linklet. Эта настройка не влияет на вход в аккаунты.",
         "Open Quick Search": "Открыть быстрый поиск",
+        "Open": "Открыть",
+        "Enable Quick Search": "Включить быстрый поиск",
+        "Open the search panel from the Linklet menu, with a shortcut, or by pointing at the notch.": "Открывает панель через меню Linklet, сочетание клавиш или наведение на чёлку.",
+        "Panel style": "Вид панели",
+        "Opens at the top edge. On a Mac with a notch, you can hover to open it.": "Открывается у верхнего края. На Mac с чёлкой доступно наведение.",
+        "Opens in a floating panel.": "Открывается в отдельном окне на экране.",
+        "Searching the Web": "Поисковик",
+        "Also used for searches from the preview window’s address bar.": "Применяется также к запросам в адресной строке окна просмотра.",
         "Open Example Page": "Открыть пример страницы",
         "Browse in a compact window alongside your work.": "Открывайте сайты в компактном окне рядом с другими приложениями.",
         "Open an example page or find a website with Quick Search.": "Откройте пример страницы или найдите сайт через быстрый поиск.",
@@ -290,7 +319,7 @@ final class AppLanguage: ObservableObject {
         "On click": "По нажатию",
         "On hover": "По наведению",
         "Show Open in browser button": "Показывать кнопку «Открыть в браузере»",
-        "The arrow beside the page address opens the browser menu. The selected browser appears first and opens the original link with ⌘1.": "Стрелка справа от адреса открывает меню браузеров. Выбранный браузер стоит первым и открывает исходную ссылку по ⌘1.",
+        "The arrow beside the address opens the browser menu. ⌘1 sends the original incoming link to the selected browser.": "Стрелка рядом с адресом открывает меню браузеров. ⌘1 передаёт исходную входящую ссылку выбранному браузеру.",
         "Choose a browser from the arrow menu to open the original link.": "Выберите браузер в меню со стрелкой, чтобы открыть исходную ссылку.",
         "Drag browsers to reorder when automatic sorting is off.": "Перетаскивайте браузеры для изменения порядка, когда автоматическая сортировка выключена.",
         "Opening in Another Browser": "Открытие в другом браузере",
@@ -312,11 +341,23 @@ final class AppLanguage: ObservableObject {
         "Open the original link in your chosen browser.": "Открывайте исходную ссылку в выбранном браузере.",
         "Try it yourself": "Попробуйте сами",
         "This is a Linklet window. Try the highlighted controls.": "Так выглядит окно Linklet. Нажмите на выделенные элементы.",
-        "Start using Linklet": "Начните пользоваться Linklet",
-        "You can change these settings later.": "Эти настройки можно изменить позже.",
-        "Website data is stored on this Mac. History has a separate setting.": "Данные сайтов хранятся на этом Mac. История настраивается отдельно.",
-        "Website data is temporary. History has a separate setting.": "Данные сайтов временные. История настраивается отдельно.",
-        "Find settings and this introduction in the Linklet menu bar icon.": "Настройки и знакомство доступны через значок Linklet в строке меню.",
+        "Choose a Linklet mode": "Выберите режим Linklet",
+        "You can change these settings later.": "Настройки можно изменить позже.",
+        "Quick Preview": "Быстрый просмотр",
+        "Browser Mode": "Режим браузера",
+        "For one-off links": "Для разовых ссылок",
+        "For everyday browsing": "Для ежедневной работы с сайтами",
+        "Sign-ins and preferences are temporary.": "Входы и настройки временные",
+        "Sign-ins and preferences are saved on this Mac.": "Входы и настройки сохраняются на этом Mac",
+        "No browsing history.": "Без истории просмотров",
+        "Visited pages are saved.": "Просмотренные страницы сохраняются",
+        "One window. Closes when you switch to another app.": "Одно окно. Закрывается при переключении на другое приложение.",
+        "A separate window for each link. Windows stay open.": "Отдельное окно для каждой ссылки. Окна остаются открытыми.",
+        "Switch to Quick Preview?": "Перейти на быстрый просмотр?",
+        "Delete and Continue": "Удалить и продолжить",
+        "Saved website data will be deleted and preview windows will close.": "Сохранённые данные сайтов будут удалены, а окна просмотра закроются.",
+        "Saved website data and browsing history will be deleted. Preview windows will close.": "Сохранённые данные сайтов и история просмотров будут удалены. Окна просмотра закроются.",
+        "Open preview windows will close when website data saving is enabled.": "При включении сохранения данных сайтов открытые окна просмотра закроются.",
         "You're ready": "Можно начинать",
         "Start with Quick Search or customize Linklet.": "Начните с быстрого поиска или настройте Linklet под себя.",
         "To open links automatically, make Linklet your default browser in settings.": "Для автоматического открытия ссылок выберите Linklet браузером по умолчанию в настройках.",
@@ -343,7 +384,6 @@ final class AppLanguage: ObservableObject {
         "Continue in browser": "Продолжить в браузере",
         "Website window": "Окно сайта",
         "Sidebar": "Боковая панель",
-        "Sidebar Activation": "Открытие панели",
         "Sidebar appearance": "Вид боковой панели",
         "Appearance": "Внешний вид",
         "Black": "Чёрный",
@@ -384,6 +424,7 @@ final class AppLanguage: ObservableObject {
         "Downloaded files will remain on disk. Active downloads will continue.": "Скачанные файлы останутся на диске. Активные загрузки продолжатся.",
         "The server returned HTTP %d.": "Сервер вернул ошибку HTTP %d.",
         "Cancel download": "Отменить загрузку",
+        "Cancel download of %@": "Отменить загрузку файла %@",
         "Show in Finder": "Показать в Finder",
         "Clear completed downloads": "Очистить завершённые",
         "Downloads in progress": "Есть незавершённые загрузки",
@@ -424,8 +465,8 @@ final class AppLanguage: ObservableObject {
         "Search engine": "Поисковик",
         "Show search engine icon": "Показывать значок поисковика",
         "Design": "Дизайн",
-        "Floating panel": "Всплывающая",
-        "Notch": "Чёлка",
+        "Floating panel": "Плавающая панель",
+        "Notch": "Из чёлки",
         "Choose a search engine for this query": "Выбрать поисковик для этого запроса",
         "Open search": "Открыть поиск",
         "Press a shortcut…": "Нажмите сочетание…",
@@ -583,12 +624,13 @@ final class AppLanguage: ObservableObject {
         "System language": "Как в системе",
         "Linklet Settings": "Настройки Linklet",
         "Hide preview": "Скрывать",
+        "Close previews": "Закрывать окна",
+        "Preview windows close when you switch to another app.": "Окна просмотра закрываются при переключении на другое приложение.",
         "Keep open": "Оставлять открытым",
 
         "Keep on top": "Поверх других окон",
-        "The preview hides when you switch to another app.": "Окно скрывается при переходе в другое приложение.",
-        "The preview stays open; other windows can appear in front of it.": "Окно остаётся открытым, но другие окна могут его перекрывать.",
-        "The preview stays visible above other applications.": "Окно остаётся поверх других приложений.",
+        "Preview windows stay open. Other windows can appear in front of them.": "Окна просмотра остаются открытыми. Другие окна могут их перекрывать.",
+        "Preview windows stay visible above other apps.": "Окна просмотра остаются поверх других приложений.",
         "Preview first. Choose the right browser second.": "Сначала посмотрите, затем откройте в своём браузере.",
         "Default link handler": "Открытие ссылок",
         "Linklet handles web links on this Mac.": "Linklet открывает ссылки по умолчанию.",
@@ -655,6 +697,8 @@ final class AppLanguage: ObservableObject {
         "Only HTTP and HTTPS links can be previewed.": "Просмотр доступен только для ссылок HTTP и HTTPS.",
         "Enter a valid web address.": "Введите корректный адрес сайта.",
         "Open in %@": "Открыть в %@",
+        "Open %@?": "Открыть %@?",
+        "A link on %@ asks to open another app.": "Ссылка на сайте %@ запрашивает открытие другого приложения.",
         "%d of %d": "%d из %d",
         "Used %d×": "Открытий: %d"
     ]

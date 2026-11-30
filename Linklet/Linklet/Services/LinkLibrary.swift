@@ -52,21 +52,43 @@ enum SidebarAppearance: String, CaseIterable, Identifiable {
     }
 }
 
-/// Explicit bookmarks persist. Visited pages stay in memory unless saving is enabled.
+enum BrowsingHistoryMode: CaseIterable, Identifiable {
+    case disabled, session, saved
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .disabled: L("Don't record")
+        case .session: L("Until quitting Linklet")
+        case .saved: L("Keep on this Mac")
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .disabled: L("Linklet does not record visited pages.")
+        case .session: L("History is kept until you quit Linklet. This setting does not affect website sign-ins.")
+        case .saved: L("History is kept on this Mac after you quit Linklet. Turning this off deletes saved history.")
+        }
+    }
+}
+
+/// Bookmarks are independent of how browsing history is recorded.
 @MainActor
 final class LinkLibrary: ObservableObject {
     static let recentLimit = 200
     @Published private(set) var isEnabled: Bool
-    @Published private(set) var savesHistory: Bool
+    @Published private(set) var historyMode: BrowsingHistoryMode
+    var savesHistory: Bool { historyMode == .saved }
     @Published private(set) var showsRevealIndicator: Bool
     @Published private(set) var hidesInFullScreen: Bool
-    @Published private(set) var separatesSections: Bool
     @Published private(set) var showsSidebarSearch: Bool
-    @Published private(set) var sectionWidths: [String: Double]
     @Published private(set) var sidebarWidth: Double
     @Published private(set) var edgeOpenDelay: TimeInterval
     @Published private(set) var sidebarAppearance: SidebarAppearance
     @Published private(set) var isHistoryClearPending = false
+    @Published private(set) var pendingHistoryMode: BrowsingHistoryMode?
     @Published private(set) var folders: [BookmarkFolder]
     @Published private(set) var folderAssignments: [String: UUID]
     @Published private(set) var recentLinks: [RecentLink]
@@ -85,7 +107,8 @@ final class LinkLibrary: ObservableObject {
     @Published private(set) var rootOrder: [UUID]
     private weak var settings: SearchSettings?
     private let defaults: UserDefaults
-    private var positionSave: Task<Void, Never>?
+    private var historySave: Task<Void, Never>?
+    private var historyNeedsSave = false
     private(set) var historyRevision = 0
 
     init(defaults: UserDefaults) {
@@ -98,10 +121,7 @@ final class LinkLibrary: ObservableObject {
         expandedSections = Set(SidebarSection.allCases.filter { defaults.object(forKey: "sidebarExpanded.\($0.rawValue)") as? Bool ?? true })
         let savedWidth = defaults.object(forKey: "sidebarWidth") as? Double ?? 300
         sidebarWidth = savedWidth.isFinite && savedWidth > 0 ? savedWidth : 300
-        separatesSections = defaults.bool(forKey: "sidebarSeparatesSections")
         showsSidebarSearch = defaults.bool(forKey: "sidebarShowsSearch")
-        sectionWidths = (defaults.dictionary(forKey: "sidebarSectionWidths") as? [String: Double] ?? [:])
-            .filter { $0.value.isFinite && $0.value > 0 }
         isEnabled = defaults.object(forKey: "sidebarEnabled") as? Bool ?? true
         sidebarAppearance = defaults.string(forKey: "sidebarAppearance").flatMap(SidebarAppearance.init(rawValue:))
             ?? (SidebarAppearance.supportsGlass ? .glass : .black)
@@ -109,8 +129,12 @@ final class LinkLibrary: ObservableObject {
         hidesInFullScreen = defaults.bool(forKey: "sidebarHidesInFullScreen")
         let delay = defaults.object(forKey: "sidebarEdgeOpenDelay") as? Double ?? 0.4
         edgeOpenDelay = Self.clampedEdgeDelay(delay)
-        let saves = defaults.bool(forKey: "sidebarSavesHistory")
-        savesHistory = saves
+        let historyMode: BrowsingHistoryMode = if defaults.bool(forKey: "sidebarHistoryDisabled") {
+            .disabled
+        } else {
+            defaults.bool(forKey: "sidebarSavesHistory") ? .saved : .session
+        }
+        self.historyMode = historyMode
         let savedFolders = Self.read([BookmarkFolder].self, key: "bookmarkFolders", defaults: defaults) ?? []
         rootOrder = Self.read([UUID].self, key: "bookmarkRootOrder", defaults: defaults) ?? []
         folders = savedFolders
@@ -122,9 +146,23 @@ final class LinkLibrary: ObservableObject {
             // Older profiles had no saved disclosure state and showed every folder.
             expandedFolderIDs = folderIDs
         }
-        recentLinks = saves ? Array((Self.read([RecentLink].self, key: "recentLinks", defaults: defaults) ?? [])
-            .filter { $0.url != nil }.prefix(Self.recentLimit)) : []
-        if !saves { defaults.removeObject(forKey: "recentLinks") }
+        if historyMode == .saved {
+            let saved = Self.read([RecentLink].self, key: "recentLinks", defaults: defaults) ?? []
+            recentLinks = Array(saved.lazy.compactMap { link -> RecentLink? in
+                guard let original = link.url, let url = URLPolicy.historyURL(original) else { return nil }
+                guard link.address != url.absoluteString else { return link }
+                return RecentLink(id: link.id, address: url.absoluteString,
+                                  title: link.title.replacingOccurrences(of: link.address, with: url.absoluteString),
+                                  openedAt: link.openedAt, position: link.position)
+            }.prefix(Self.recentLimit))
+            if recentLinks != saved {
+                historyNeedsSave = true
+                flushHistory()
+            }
+        } else {
+            recentLinks = []
+            defaults.removeObject(forKey: "recentLinks")
+        }
     }
 
     func toggleSection(_ section: SidebarSection) {
@@ -154,26 +192,9 @@ final class LinkLibrary: ObservableObject {
         delay.isFinite ? min(2, max(0.1, delay)) : 0.4
     }
 
-    func setSeparatesSections(_ enabled: Bool) {
-        separatesSections = enabled
-        defaults.set(enabled, forKey: "sidebarSeparatesSections")
-    }
-
     func setShowsSidebarSearch(_ enabled: Bool) {
         showsSidebarSearch = enabled
         defaults.set(enabled, forKey: "sidebarShowsSearch")
-    }
-
-    func width(for section: SidebarSection?) -> Double {
-        guard let section else { return sidebarWidth }
-        return sectionWidths[section.rawValue] ?? 260
-    }
-
-    func setWidth(_ width: Double, for section: SidebarSection?) {
-        guard let section else { setSidebarWidth(width); return }
-        guard width.isFinite, width > 0 else { return }
-        sectionWidths[section.rawValue] = width
-        defaults.set(sectionWidths, forKey: "sidebarSectionWidths")
     }
 
     static func matches(_ query: String, in values: String...) -> Bool {
@@ -228,10 +249,42 @@ final class LinkLibrary: ObservableObject {
     }
 
     func setSavesHistory(_ enabled: Bool) {
-        positionSave?.cancel()
-        savesHistory = enabled
-        defaults.set(enabled, forKey: "sidebarSavesHistory")
-        persistHistory()
+        setHistoryMode(enabled ? .saved : .session)
+    }
+
+    func requestHistoryMode(_ mode: BrowsingHistoryMode) {
+        guard mode != historyMode else { cancelHistoryModeChange(); return }
+        if !recentLinks.isEmpty, historyMode == .saved || mode == .disabled {
+            cancelHistoryClear()
+            pendingHistoryMode = mode
+        } else {
+            setHistoryMode(mode)
+        }
+    }
+
+    func cancelHistoryModeChange() { pendingHistoryMode = nil }
+
+    func confirmHistoryModeChange() {
+        guard let pendingHistoryMode else { return }
+        setHistoryMode(pendingHistoryMode)
+    }
+
+    func setHistoryMode(_ mode: BrowsingHistoryMode) {
+        cancelHistoryModeChange()
+        guard historyMode != mode else { return }
+        cancelHistorySave()
+        // A page visited while history was disabled cannot be added just by closing it later.
+        if historyMode == .disabled { historyRevision += 1 }
+        historyMode = mode
+        defaults.set(savesHistory, forKey: "sidebarSavesHistory")
+        defaults.set(mode == .disabled, forKey: "sidebarHistoryDisabled")
+        switch mode {
+        case .disabled: clearHistory()
+        case .session: defaults.removeObject(forKey: "recentLinks")
+        case .saved:
+            historyNeedsSave = true
+            flushHistory()
+        }
     }
 
     func recordOpening(_ url: URL, now: Date = Date()) {
@@ -239,64 +292,70 @@ final class LinkLibrary: ObservableObject {
     }
 
     func recordVisit(_ url: URL, title: String, now: Date = Date()) {
-        guard URLPolicy.canPreview(url), url.host?.isEmpty == false else { return }
-        let previous = recentLinks.first { $0.address == url.absoluteString }
-        recentLinks.removeAll { $0.address == url.absoluteString }
-        let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        recentLinks.insert(RecentLink(id: previous?.id ?? UUID(), address: url.absoluteString,
-            title: title.isEmpty ? (previous?.title ?? url.host ?? url.absoluteString) : title,
-            openedAt: now, position: previous?.position), at: 0)
-        recentLinks = Array(recentLinks.prefix(Self.recentLimit))
-        persistHistory()
+        guard historyMode != .disabled, let address = URLPolicy.historyURL(url) else { return }
+        saveVisit(address, title: historyTitle(title, original: url, address: address), at: now, position: nil)
+    }
+
+    private func saveVisit(_ url: URL, title: String, at date: Date, position: PagePosition?) {
+        let address = url.absoluteString
+        let previous = recentLinks.first { $0.address == address }
+        let entry = RecentLink(id: previous?.id ?? UUID(), address: address,
+            title: title.isEmpty ? (previous?.title ?? url.host ?? address) : title,
+            openedAt: date, position: position ?? previous?.position)
+        let others = recentLinks.lazy.filter { $0.address != address }.prefix(Self.recentLimit - 1)
+        recentLinks = [entry] + Array(others)
+        scheduleHistorySave()
     }
 
     func updatePosition(_ position: PagePosition, for url: URL) {
-        guard position.isValid, let index = recentLinks.firstIndex(where: { $0.address == url.absoluteString }),
+        guard position.isValid, let address = URLPolicy.historyURL(url)?.absoluteString,
+              let index = recentLinks.firstIndex(where: { $0.address == address }),
               recentLinks[index].position != position else { return }
         recentLinks[index].position = position
-        // Scroll events update memory immediately; disk writes are coalesced.
-        positionSave?.cancel()
-        guard savesHistory else { return }
-        positionSave = Task { @MainActor [weak self] in
-            do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
-            self?.persistHistory()
-        }
+        scheduleHistorySave()
     }
 
     func recordClosing(_ url: URL, title: String, position: PagePosition?, revision: Int? = nil) {
-        guard URLPolicy.canPreview(url), url.host?.isEmpty == false else { return }
+        guard historyMode != .disabled, let address = URLPolicy.historyURL(url) else { return }
         // Clearing/removing history must not be undone by a later close/scroll.
         // A still-open page evicted by the 200-item limit may rejoin on close.
-        guard recentLinks.contains(where: { $0.address == url.absoluteString })
+        guard recentLinks.contains(where: { $0.address == address.absoluteString })
                 || revision == historyRevision else { return }
-        recordVisit(url, title: title)
-        if let position, position.isValid { recentLinks[0].position = position }
-        positionSave?.cancel()
-        persistHistory()
+        saveVisit(address, title: historyTitle(title, original: url, address: address), at: Date(),
+                  position: position.flatMap { $0.isValid ? $0 : nil })
     }
 
     func flushHistory() {
-        positionSave?.cancel()
-        persistHistory()
+        guard savesHistory, historyNeedsSave else { return }
+        cancelHistorySave()
+        if let data = try? JSONEncoder().encode(recentLinks) { writeHistory(data) }
     }
 
     func updateTitle(_ title: String, for url: URL) {
-        let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty, let index = recentLinks.firstIndex(where: { $0.address == url.absoluteString }),
+        guard let address = URLPolicy.historyURL(url) else { return }
+        let title = historyTitle(title, original: url, address: address)
+        guard !title.isEmpty, let index = recentLinks.firstIndex(where: { $0.address == address.absoluteString }),
               recentLinks[index].title != title else { return }
         recentLinks[index].title = title
-        persistHistory()
+        scheduleHistorySave()
+    }
+
+    private func historyTitle(_ title: String, original: URL, address: URL) -> String {
+        title.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: original.absoluteString, with: address.absoluteString)
     }
 
     func removeRecent(_ link: RecentLink) {
         historyRevision += 1
         recentLinks.removeAll { $0.id == link.id }
-        persistHistory()
+        historyNeedsSave = savesHistory
+        flushHistory()
     }
 
     func clearHistory() {
         historyRevision += 1
-        positionSave?.cancel()
+        cancelHistorySave()
+        cancelHistoryModeChange()
         isHistoryClearPending = false
         recentLinks = []
         resetRecentDisplayLimit()
@@ -421,9 +480,31 @@ final class LinkLibrary: ObservableObject {
         defaults.set(try? JSONEncoder().encode(folderAssignments), forKey: "bookmarkFolderAssignments")
     }
 
-    private func persistHistory() {
-        if savesHistory { defaults.set(try? JSONEncoder().encode(recentLinks), forKey: "recentLinks") }
-        else { defaults.removeObject(forKey: "recentLinks") }
+    private func scheduleHistorySave() {
+        guard savesHistory else { return }
+        historyNeedsSave = true
+        guard historySave == nil else { return }
+        // Keep the sidebar current while visits, titles and scroll events share one disk write.
+        historySave = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+            guard let snapshot = self?.recentLinks else { return }
+            let data = await Task.detached(priority: .utility) { try? JSONEncoder().encode(snapshot) }.value
+            guard !Task.isCancelled, let self else { return }
+            historySave = nil
+            if let data { writeHistory(data) }
+            historyNeedsSave = recentLinks != snapshot
+            if historyNeedsSave { scheduleHistorySave() }
+        }
+    }
+
+    private func cancelHistorySave() {
+        historySave?.cancel()
+        historySave = nil
+        historyNeedsSave = false
+    }
+
+    private func writeHistory(_ data: Data) {
+        defaults.set(data, forKey: "recentLinks")
     }
 
     private static func read<T: Decodable>(_ type: T.Type, key: String, defaults: UserDefaults) -> T? {

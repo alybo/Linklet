@@ -4,7 +4,8 @@ import Carbon
 import ObjectiveC
 import SwiftUI
 
-private final class SidebarPanel: NSPanel {
+final class SidebarPanel: NSPanel {
+    var allowsKeyboardFocus = true
     var keepsGlassAppearanceActive = false
     var handleSearchKeyDown: ((NSEvent) -> Bool)?
 
@@ -24,7 +25,7 @@ private final class SidebarPanel: NSPanel {
         return Self.nativeActiveAppearance?(self, Self.activeAppearanceSelector) ?? isKeyWindow
     }
 
-    override var canBecomeKey: Bool { true }
+    override var canBecomeKey: Bool { allowsKeyboardFocus }
     override var canBecomeMain: Bool { false }
 
     override func sendEvent(_ event: NSEvent) {
@@ -42,25 +43,22 @@ private final class SidebarPanel: NSPanel {
 @MainActor
 final class SidebarWindowController: NSWindowController, NSWindowDelegate {
     private(set) var indicatorWindow: NSPanel?
-    private(set) var sectionIndicators: [SidebarSection: NSPanel] = [:]
-    private var modeObservation: AnyCancellable?
-    private var hoveredSection: SidebarSection?
-    private var sectionEnteredAt: Date?
     let editor = SidebarEditorState()
     let reveal = SidebarRevealState()
     private var editorObservation: AnyCancellable?
     private let library: LinkLibrary
     private let windows: BrowserWindowRegistry
+    let downloadEdge: DownloadEdgeWindowController
     private var isClosingPreview = false
+    private weak var previousPreviewWindow: PreviewWindow?
     private var timer: Timer?
     private let hotKey = SearchHotKey(identifier: 2)
     private var enabledObservation: AnyCancellable?
     private var appearanceObservation: AnyCancellable?
     private var focusObservation: AnyCancellable?
-    private var fullScreenPreferenceObservation: AnyCancellable?
-    private var presentationObservation: NSKeyValueObservation?
-    private var spaceObservation: AnyCancellable?
-    private let presentationOptions: () -> NSApplication.PresentationOptions
+    private var fullscreenObservation: AnyCancellable?
+    private let fullscreenPolicy: PanelFullscreenPolicy
+    private var deferredPresentation: (screen: NSScreen, scrollToDownloads: Bool)?
     private var edgeScreenID: ObjectIdentifier?
     private var edgeEnteredAt: Date?
     private var leftPanelAt: Date?
@@ -78,11 +76,13 @@ final class SidebarWindowController: NSWindowController, NSWindowDelegate {
     static let concealShoulderDuration: TimeInterval = 0.14
 
     init(model: AppModel, reduceMotion: @escaping () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion },
-         presentationOptions: @escaping () -> NSApplication.PresentationOptions = { NSApp.currentSystemPresentationOptions }) {
+         fullscreenPolicy: PanelFullscreenPolicy? = nil) {
         library = model.linkLibrary
         windows = model.windowRegistry
+        downloadEdge = DownloadEdgeWindowController(
+            library: model.linkLibrary, downloads: model.downloads, reduceMotion: reduceMotion)
         self.reduceMotion = reduceMotion
-        self.presentationOptions = presentationOptions
+        self.fullscreenPolicy = fullscreenPolicy ?? model.panelFullscreenPolicy
         let panel = SidebarPanel(contentRect: NSRect(x: 0, y: 0, width: 300, height: 700),
                                  styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isFloatingPanel = true
@@ -104,6 +104,9 @@ final class SidebarWindowController: NSWindowController, NSWindowDelegate {
         }
         let hosting = NSHostingController(rootView: SidebarPanelSurface(model: model, library: library,
             reveal: reveal, editor: editor, dismiss: { [weak self] in self?.hide() },
+            activateWindow: { [weak self, weak model] id in
+                model?.activatePreviewWindow(id, from: self)
+            },
             closeWindow: { [weak self] id in self?.closePreview(id) }))
         hosting.sizingOptions = []
         let resizeHandle = SidebarResizeView()
@@ -123,7 +126,8 @@ final class SidebarWindowController: NSWindowController, NSWindowDelegate {
             }
         editorObservation = editor.$presentation.sink { [weak self] presentation in
             guard presentation != nil, let self else { return }
-            guard !self.isBlockedByFullScreen else {
+            let screen = self.window?.screen ?? self.screenAtMouse() ?? NSScreen.main
+            guard self.fullscreenPolicy.availability().allowsOpening(on: screen) else {
                 DispatchQueue.main.async { self.hide(animated: false) }
                 return
             }
@@ -136,28 +140,21 @@ final class SidebarWindowController: NSWindowController, NSWindowDelegate {
             // An inline editor explicitly orders the panel front. Keep logical
             // visibility in sync even if edge/focus dismissal just ran.
             self.isPresented = true
+            self.rememberPreviewFocus()
             self.window?.makeKeyAndOrderFront(nil)
-        }
-        modeObservation = library.$separatesSections.dropFirst().sink { [weak self] _ in
-            DispatchQueue.main.async {
-                self?.hide(animated: false)
-                self?.editor.activeSection = nil
-                self?.editor.endSearch()
-            }
         }
         hotKey.action = { [weak self] in self?.toggle() }
         enabledObservation = library.$isEnabled.sink { [weak self] enabled in
             self?.setMonitoring(enabled)
         }
-        fullScreenPreferenceObservation = library.$hidesInFullScreen.dropFirst().sink { [weak self] _ in
-            // Published sends before the new preference is assigned.
-            DispatchQueue.main.async { self?.refreshFullScreenAvailability() }
+        fullscreenObservation = self.fullscreenPolicy.changes.sink { [weak self] change in
+            guard let self else { return }
+            if change == .environment { self.deferredPresentation = nil }
+            if self.window?.isVisible == true || self.downloadEdge.window?.isVisible == true ||
+                self.indicatorWindow != nil || self.deferredPresentation != nil {
+                self.refreshFullScreenAvailability()
+            }
         }
-        presentationObservation = NSApp.observe(\.currentSystemPresentationOptions) { [weak self] _, _ in
-            Task { @MainActor in self?.refreshFullScreenAvailability() }
-        }
-        spaceObservation = NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.activeSpaceDidChangeNotification)
-            .receive(on: RunLoop.main).sink { [weak self] _ in self?.refreshFullScreenAvailability() }
     }
 
     deinit { timer?.invalidate(); animationTimer?.invalidate() }
@@ -165,23 +162,19 @@ final class SidebarWindowController: NSWindowController, NSWindowDelegate {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     func toggle() {
-        guard library.isEnabled, !isBlockedByFullScreen else { return }
+        guard library.isEnabled else { return }
         if isPresented { hide() }
         else if let screen = screenAtMouse() ?? NSScreen.main { present(on: screen, manual: true) }
     }
 
     func show() {
-        guard library.isEnabled, !isBlockedByFullScreen,
-              let screen = screenAtMouse() ?? NSScreen.main else { return }
+        guard library.isEnabled, let screen = screenAtMouse() ?? NSScreen.main else { return }
         present(on: screen, manual: true)
     }
 
     func showDownloads() {
-        guard !isBlockedByFullScreen else { return }
-        editor.cancel()
-        if !library.expandedSections.contains(.downloads) { library.toggleSection(.downloads) }
-        if let screen = screenAtMouse() ?? NSScreen.main { present(on: screen, manual: true, section: .downloads) }
-        editor.downloadsRequest += 1
+        guard let screen = screenAtMouse() ?? NSScreen.main else { return }
+        present(on: screen, manual: true, scrollToDownloads: true)
     }
 
     func hide(animated: Bool = true) {
@@ -195,7 +188,7 @@ final class SidebarWindowController: NSWindowController, NSWindowDelegate {
         library.cancelHistoryClear()
         windows.downloads.cancelHistoryClear()
         window?.ignoresMouseEvents = true
-        clearIndicators()
+        clearIndicator()
         isResizing = false
         waitsForPointerEntry = false
         edgeEnteredAt = nil
@@ -207,8 +200,29 @@ final class SidebarWindowController: NSWindowController, NSWindowDelegate {
             stopAnimation()
             reveal.progress = 0
             reveal.shoulderProgress = 0
-            window?.orderOut(nil)
+            finishDismissal()
         }
+    }
+
+    func dismissForWebPreview() {
+        deferredPresentation = nil
+        previousPreviewWindow = nil
+        suppressedUntil = Date().addingTimeInterval(0.8)
+        edgeEnteredAt = nil
+        edgeScreenID = nil
+        guard isPresented || window?.isVisible == true || indicatorWindow != nil
+        else { return }
+        hide(animated: false)
+    }
+
+    private func rememberPreviewFocus() {
+        if window?.isKeyWindow == false { previousPreviewWindow = NSApp.keyWindow as? PreviewWindow }
+    }
+
+    private func finishDismissal() {
+        let preview = previousPreviewWindow
+        previousPreviewWindow = nil
+        PreviewWindow.dismissPanel(window, returningFocusTo: preview)
     }
 
     private func setMonitoring(_ enabled: Bool) {
@@ -221,7 +235,11 @@ final class SidebarWindowController: NSWindowController, NSWindowDelegate {
             timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated { self?.pollMouse() }
             }
-        } else { hide(animated: false) }
+        } else {
+            deferredPresentation = nil
+            hide(animated: false)
+            downloadEdge.hide()
+        }
     }
 
     private func screenAtMouse() -> NSScreen? {
@@ -249,7 +267,8 @@ final class SidebarWindowController: NSWindowController, NSWindowDelegate {
         }
         guard library.showsSidebarSearch, textInput?.isFieldEditor != true,
               !event.modifierFlags.contains(.command), !event.modifierFlags.contains(.control),
-              let characters = event.charactersIgnoringModifiers, !characters.isEmpty,
+              let characters = event.charactersIgnoringModifiers,
+              !characters.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               characters.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) && !(0xF700...0xF8FF).contains($0.value) })
         else { return false }
         editor.beginSearch(with: event)
@@ -264,9 +283,29 @@ final class SidebarWindowController: NSWindowController, NSWindowDelegate {
     private func pollMouse() { pollMouse(at: NSEvent.mouseLocation, now: Date()) }
 
     func pollMouse(at point: NSPoint, now: Date) {
-        if isBlockedByFullScreen { refreshFullScreenAvailability(); return }
+        guard library.isEnabled else { return }
+        let screen = NSScreen.screens.first { $0.frame.contains(point) }
+        let nearEdge = screen.map { point.x <= $0.frame.minX + 36 } == true
+        let hasDownloads = windows.downloads.hasActiveDownloads || downloadEdge.window?.isVisible == true
+        let availability = nearEdge || hasDownloads || window?.isVisible == true || indicatorWindow != nil
+            ? fullscreenPolicy.availability() : .displays([])
+        applyFullscreenAvailability(availability)
+        let downloadScreen = downloadEdge.window?.isVisible == true ? downloadEdge.window?.screen : (screen ?? NSScreen.main)
+        if window?.isVisible == false, availability.allowsOpening(on: downloadScreen) {
+            let transfers = windows.downloads.hasActiveDownloads ? windows.downloads.items.filter(\.isTransferring) : []
+            if downloadEdge.poll(at: point, transfers: transfers) {
+                clearIndicator()
+                edgeEnteredAt = nil
+                edgeScreenID = nil
+                return
+            }
+        }
+        guard availability.allowsOpening(on: screen) else {
+            edgeEnteredAt = nil
+            edgeScreenID = nil
+            return
+        }
         guard let window, now >= suppressedUntil else { return }
-        if library.separatesSections { pollSeparatedPanels(at: point, now: now); return }
         if isPresented {
             let containsPointer = window.frame.insetBy(dx: -8, dy: -8).contains(point)
             if containsPointer { waitsForPointerEntry = false }
@@ -291,12 +330,12 @@ final class SidebarWindowController: NSWindowController, NSWindowDelegate {
             indicatorWindow = nil
         }
         if let indicator = indicatorWindow {
-            if indicator.frame.contains(point), let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }) {
+            if indicator.frame.contains(point), let screen {
                 present(on: screen, manual: false)
                 return
             }
         }
-        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }),
+        guard let screen,
               Self.isAtLeftEdge(point, screenFrame: screen.frame, visibleFrame: screen.visibleFrame) else {
             indicatorWindow?.orderOut(nil)
             indicatorWindow = nil
@@ -315,9 +354,9 @@ final class SidebarWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    static func clampedWidth(_ preferred: CGFloat, screenFrame: NSRect, visibleFrame: NSRect, separated: Bool = false) -> CGFloat {
+    static func clampedWidth(_ preferred: CGFloat, screenFrame: NSRect, visibleFrame: NSRect) -> CGFloat {
         let maximum = max(1, min(screenFrame.width / 4, visibleFrame.width))
-        return min(maximum, max(min(separated ? 180 : 200, maximum), preferred.isFinite ? preferred : 300))
+        return min(maximum, max(min(200, maximum), preferred.isFinite ? preferred : 300))
     }
 
     func resize(to preferred: CGFloat) {
@@ -327,8 +366,7 @@ final class SidebarWindowController: NSWindowController, NSWindowDelegate {
         reveal.shoulderProgress = 1
         var frame = window.frame
         frame.origin.x = screen.frame.minX
-        frame.size.width = Self.clampedWidth(preferred, screenFrame: screen.frame, visibleFrame: screen.visibleFrame,
-                                            separated: editor.activeSection != nil)
+        frame.size.width = Self.clampedWidth(preferred, screenFrame: screen.frame, visibleFrame: screen.visibleFrame)
         window.setFrame(frame, display: true)
         presentedFrame = frame
     }
@@ -336,7 +374,7 @@ final class SidebarWindowController: NSWindowController, NSWindowDelegate {
     private func finishResizing() {
         isResizing = false
         leftPanelAt = nil
-        if let width = window?.frame.width { library.setWidth(width, for: editor.activeSection) }
+        if let width = window?.frame.width { library.setSidebarWidth(width) }
     }
 
     static func panelFrame(screenFrame: NSRect, visibleFrame: NSRect, preferredWidth: CGFloat = 300) -> NSRect {
@@ -353,7 +391,7 @@ final class SidebarWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func showIndicator(on screen: NSScreen) {
-        guard indicatorWindow == nil, !isBlockedByFullScreen else { return }
+        guard indicatorWindow == nil, fullscreenPolicy.availability().allowsOpening(on: screen) else { return }
         let frame = Self.indicatorFrame(screenFrame: screen.frame)
         let indicator = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         indicator.backgroundColor = .clear
@@ -372,95 +410,9 @@ final class SidebarWindowController: NSWindowController, NSWindowDelegate {
         indicator.setFrame(frame, display: true)
     }
 
-    private func clearIndicators() {
+    private func clearIndicator() {
         indicatorWindow?.orderOut(nil)
         indicatorWindow = nil
-        sectionIndicators.values.forEach { $0.orderOut(nil) }
-        sectionIndicators.removeAll()
-        hoveredSection = nil
-        sectionEnteredAt = nil
-    }
-
-    /// Fixed quarter-screen anchors build muscle memory; the pane grows around its own tab.
-    static func sectionIndicatorFrame(index: Int, visibleFrame: NSRect) -> NSRect {
-        let slot = visibleFrame.height / 4
-        let height = min(70, slot - 4)
-        let center = visibleFrame.maxY - slot * (CGFloat(index) + 0.5)
-        return NSRect(x: visibleFrame.minX, y: center - height / 2, width: 30, height: max(1, height))
-    }
-
-    static func sectionPanelFrame(index: Int, screenFrame: NSRect, visibleFrame: NSRect, preferredWidth: CGFloat) -> NSRect {
-        let anchor = sectionIndicatorFrame(index: index, visibleFrame: visibleFrame)
-        let height = min(460, max(280, visibleFrame.height * 0.5), visibleFrame.height)
-        let y = min(max(anchor.midY - height / 2, visibleFrame.minY), visibleFrame.maxY - height)
-        return NSRect(x: screenFrame.minX, y: y,
-                      width: clampedWidth(preferredWidth, screenFrame: screenFrame, visibleFrame: visibleFrame, separated: true),
-                      height: height)
-    }
-
-    private func showSectionIndicators(on screen: NSScreen) {
-        for (index, section) in library.sectionOrder.enumerated() {
-            var frame = Self.sectionIndicatorFrame(index: index, visibleFrame: screen.visibleFrame)
-            frame.origin.x = screen.frame.minX
-            let indicator: NSPanel
-            if let existing = sectionIndicators[section] { indicator = existing }
-            else {
-                indicator = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-                indicator.backgroundColor = .clear
-                indicator.isOpaque = false
-                indicator.hasShadow = false
-                indicator.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
-                indicator.hidesOnDeactivate = false
-                indicator.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-                let view = SidebarRevealView(frame: NSRect(origin: .zero, size: frame.size))
-                view.section = section
-                view.toolTip = section.title
-                view.setAccessibilityLabel(section.title)
-                view.onPress = { [weak self] in self?.present(on: screen, manual: true, section: section) }
-                indicator.contentView = view
-                sectionIndicators[section] = indicator
-            }
-            (indicator.contentView as? SidebarRevealView)?.isSelected = isPresented && editor.activeSection == section
-            indicator.setFrame(frame, display: true)
-            indicator.orderFrontRegardless()
-        }
-    }
-
-    private func pollSeparatedPanels(at point: NSPoint, now: Date) {
-        guard let window, let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }) else {
-            if isPresented { hide() } else { clearIndicators() }
-            return
-        }
-        let nearEdge = point.x >= screen.frame.minX && point.x <= screen.frame.minX + 36
-            && point.y >= screen.visibleFrame.minY && point.y <= screen.visibleFrame.maxY
-        let screenID = ObjectIdentifier(screen)
-        if nearEdge {
-            if edgeScreenID != screenID { edgeEnteredAt = now; edgeScreenID = screenID }
-            if let edgeEnteredAt, now.timeIntervalSince(edgeEnteredAt) >= 0.25 { showSectionIndicators(on: screen) }
-        }
-        if let hit = library.sectionOrder.first(where: { sectionIndicators[$0]?.frame.contains(point) == true }) {
-            leftPanelAt = nil
-            if hoveredSection != hit { hoveredSection = hit; sectionEnteredAt = now }
-            if !isResizing, !editor.isEditing, !isPresented || editor.activeSection != hit,
-               let entered = sectionEnteredAt, now.timeIntervalSince(entered) >= 0.12 {
-                present(on: screen, manual: false, section: hit)
-            }
-            return
-        }
-        hoveredSection = nil
-        sectionEnteredAt = nil
-        if isPresented {
-            let containsPointer = window.frame.insetBy(dx: -8, dy: -8).contains(point)
-            if containsPointer { waitsForPointerEntry = false }
-            if containsPointer || nearEdge || waitsForPointerEntry || isResizing || editor.isEditing || hasSearchFocus || window.attachedSheet != nil {
-                leftPanelAt = nil
-            } else if let leftPanelAt, now.timeIntervalSince(leftPanelAt) >= 0.5 { hide() }
-            else if leftPanelAt == nil { leftPanelAt = now }
-        } else if !nearEdge {
-            clearIndicators()
-            edgeScreenID = nil
-            edgeEnteredAt = nil
-        }
     }
 
     func closePreview(_ id: UUID) {
@@ -485,26 +437,30 @@ final class SidebarWindowController: NSWindowController, NSWindowDelegate {
         hide()
     }
 
-    private func present(on screen: NSScreen, manual: Bool, section: SidebarSection? = nil) {
-        guard let window, !isBlockedByFullScreen else { return }
-        let selected = library.separatesSections ? (section ?? editor.activeSection ?? library.sectionOrder.first) : nil
-        if editor.activeSection != selected { editor.endSearch(); editor.cancel() }
-        editor.activeSection = selected
+    private func present(on screen: NSScreen, manual: Bool, scrollToDownloads: Bool = false) {
+        let availability = fullscreenPolicy.availability()
+        guard let window, availability.allowsOpening(on: screen) else {
+            if manual, case .checking = availability {
+                deferredPresentation = (screen, scrollToDownloads)
+            }
+            return
+        }
+        deferredPresentation = nil
+        if scrollToDownloads {
+            editor.endSearch()
+            editor.cancel()
+            if !library.expandedSections.contains(.downloads) { library.toggleSection(.downloads) }
+        }
+        downloadEdge.hide()
         waitsForPointerEntry = manual
         library.resetRecentDisplayLimit()
         windows.downloads.resetHistoryDisplayLimit()
         library.cancelHistoryClear()
         windows.downloads.cancelHistoryClear()
         leftPanelAt = nil
-        if selected != nil { showSectionIndicators(on: screen) }
-        else { clearIndicators() }
-        let frame: NSRect
-        if let selected, let index = library.sectionOrder.firstIndex(of: selected) {
-            frame = Self.sectionPanelFrame(index: index, screenFrame: screen.frame, visibleFrame: screen.visibleFrame,
-                                           preferredWidth: library.width(for: selected))
-        } else {
-            frame = Self.panelFrame(screenFrame: screen.frame, visibleFrame: screen.visibleFrame, preferredWidth: library.sidebarWidth)
-        }
+        clearIndicator()
+        let frame = Self.panelFrame(screenFrame: screen.frame, visibleFrame: screen.visibleFrame,
+                                    preferredWidth: library.sidebarWidth)
         let continuing = window.isVisible && presentedFrame == frame
         stopAnimation()
         presentedFrame = frame
@@ -516,29 +472,49 @@ final class SidebarWindowController: NSWindowController, NSWindowDelegate {
             reveal.progress = reduceMotion() ? 1 : 0
             reveal.shoulderProgress = reveal.progress
         }
-        // A nonactivating NSPanel can own keyboard focus while the user's app stays
-        // active. Search off preserves the previous passive hover behavior.
+        // Revealing at the screen edge should leave the active web page interactive.
+        let canFocusOnHover = library.showsSidebarSearch && !(NSApp.isActive && windows.hasVisibleWindows)
+        if manual || canFocusOnHover { rememberPreviewFocus() }
         if manual { window.makeKeyAndOrderFront(nil) }
         else {
             window.orderFrontRegardless()
-            if library.showsSidebarSearch { window.makeKey() }
+            if canFocusOnHover { window.makeKey() }
         }
-        if library.showsSidebarSearch && !editor.isSearchVisible && !editor.isEditing { window.makeFirstResponder(nil) }
-        if selected != nil { showSectionIndicators(on: screen) }
+        if window.isKeyWindow, library.showsSidebarSearch, !editor.isSearchVisible, !editor.isEditing {
+            window.makeFirstResponder(nil)
+        }
         if reduceMotion() { reveal.progress = 1; reveal.shoulderProgress = 1 }
         else { animate(to: 1, opening: true) }
-    }
-
-    private var isBlockedByFullScreen: Bool {
-        library.hidesInFullScreen && presentationOptions().contains(.fullScreen)
+        if scrollToDownloads { editor.downloadsRequest += 1 }
     }
 
     func refreshFullScreenAvailability() {
-        guard isBlockedByFullScreen else { return }
-        hide(animated: false)
-        edgeEnteredAt = nil
-        edgeScreenID = nil
-        leftPanelAt = nil
+        let availability = fullscreenPolicy.availability()
+        applyFullscreenAvailability(availability)
+        if case .checking = availability { return }
+        if let request = deferredPresentation {
+            deferredPresentation = nil
+            if availability.allowsOpening(on: request.screen) {
+                present(on: request.screen, manual: true, scrollToDownloads: request.scrollToDownloads)
+            }
+        }
+    }
+
+    private func applyFullscreenAvailability(_ availability: PanelFullscreenPolicy.Availability) {
+        if downloadEdge.window?.isVisible == true, availability.blocks(downloadEdge.window?.screen) {
+            downloadEdge.hide()
+        }
+        if (window?.isVisible == true || editor.isEditing),
+           availability.blocks(window?.screen ?? screenAtMouse() ?? NSScreen.main) {
+            previousPreviewWindow = nil
+            hide(animated: false)
+        }
+        let indicatorScreen = indicatorWindow?.screen
+        if indicatorWindow != nil, availability.blocks(indicatorScreen) {
+            clearIndicator()
+            edgeEnteredAt = nil
+            edgeScreenID = nil
+        }
     }
 
     // A critically damped reveal settles quickly without bouncing past the screen edge.
@@ -574,13 +550,13 @@ final class SidebarWindowController: NSWindowController, NSWindowDelegate {
         guard duration > 0.001 else {
             reveal.progress = destination
             reveal.shoulderProgress = destination
-            if !isPresented { window?.orderOut(nil) }
+            if !isPresented { finishDismissal() }
             return
         }
         let started = ProcessInfo.processInfo.systemUptime
         let tick = Timer(timeInterval: 1 / Double(animationRefreshRate), repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, let window = self.window else { return }
+                guard let self, self.window != nil else { return }
                 let fraction = min(1, (ProcessInfo.processInfo.systemUptime - started) / duration)
                 let progress = Self.motionProgress(fraction, opening: opening)
                 self.reveal.progress = origin + (destination - origin) * progress
@@ -588,7 +564,7 @@ final class SidebarWindowController: NSWindowController, NSWindowDelegate {
                 self.reveal.shoulderProgress = shoulderOrigin + (destination - shoulderOrigin) * shoulderProgress
                 if fraction >= 1 {
                     self.stopAnimation()
-                    if !self.isPresented { window.orderOut(nil) }
+                    if !self.isPresented { self.finishDismissal() }
                 }
             }
         }
@@ -600,8 +576,6 @@ final class SidebarWindowController: NSWindowController, NSWindowDelegate {
 
 private final class SidebarRevealView: NSView {
     var onPress: (() -> Void)?
-    var section: SidebarSection?
-    var isSelected = false { didSet { needsDisplay = true } }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -613,22 +587,6 @@ private final class SidebarRevealView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func draw(_ dirtyRect: NSRect) {
-        if let section {
-            let path = NSBezierPath(cgPath: SidebarContour().path(in: bounds).cgPath)
-            NSColor.black.setFill()
-            path.fill()
-            if isSelected {
-                NSColor.white.withAlphaComponent(0.12).setFill()
-                path.fill()
-            }
-            let config = NSImage.SymbolConfiguration(pointSize: 15, weight: .medium)
-                .applying(NSImage.SymbolConfiguration(paletteColors: [.white]))
-            if let icon = NSImage(systemSymbolName: section.symbol, accessibilityDescription: section.title)?.withSymbolConfiguration(config) {
-                let rect = NSRect(x: 7, y: bounds.midY - 8, width: 16, height: 16)
-                icon.draw(in: rect)
-            }
-            return
-        }
         guard let image = NSImage(named: "SidebarReveal") else { return }
         NSGraphicsContext.saveGraphicsState()
         let transform = NSAffineTransform()

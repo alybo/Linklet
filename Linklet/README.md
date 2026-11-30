@@ -32,8 +32,8 @@ continue in an installed browser or a specific Orion profile.
   introduction offers explicit saving of sign-ins and site preferences locally.
   Settings can delete individual sites or all data, and expire sites after 7, 30,
   or 90 days without a top-level visit. Background requests do not renew visits.
-- Provides five native settings sections: General, Windows & Sidebar, Search & Browsers,
-  Privacy, and About Linklet. The settings window resizes, follows macOS appearance,
+- Provides seven native settings sections: General, Windows, Sidebar, Quick Search,
+  Browsers, Privacy, and About Linklet. The settings window resizes, follows macOS appearance,
   and supports Russian, English, and the system language. About includes developer
   links and a support sheet.
 - Offers an offline native tutorial with the actual address control, highlighted
@@ -178,11 +178,17 @@ working JSON is kept in Application Support/Linklet/AdGuard; bundled filters
 are the fallback if the cache is absent or cannot compile. Existing previews
 receive updated rules without an unsolicited reload; already loaded content
 changes on the next navigation/reload. Turning the switch off removes the
-rules and cancels the current update.
+rules and cancels the current update. At launch and after installing a new
+list, Linklet removes obsolete compiled AdGuard lists from its WebKit cache.
 
 SafariConverterLib is pinned to an exact revision in the Xcode project;
 Package.resolved pins its dependencies. The converter updates with the app,
-while filter data updates independently. Native Safari 16.4-compatible rules
+while filter data updates independently. Run `python3 scripts/build-local.py`
+from the repository root to check for compatible stable converter releases
+and build locally. Pass `--skip-converter-update` to build from the saved pin.
+The local script verifies the reviewed upstream version-generation plugin.
+If that plugin changes, Xcode's normal package-plugin validation applies.
+Native Safari 16.4-compatible rules
 are used for macOS 14 and later. Advanced scriptlets/extended CSS and HTML
 filtering are not enabled; this is not feature-equivalent to full AdGuard.
 No separate tracker, cookie-banner, or annoyance lists are enabled.

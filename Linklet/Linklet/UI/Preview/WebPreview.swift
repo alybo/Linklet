@@ -1,6 +1,16 @@
 import SwiftUI
 import WebKit
 
+final class PreviewWebView: WKWebView {
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard let window = window as? PreviewWindow, window.previewSession?.webView === self else { return }
+        // SwiftUI can attach the view after the window has already been ordered.
+        window.prepareWebContentForFocus()
+        (navigationDelegate as? WebPreview.Coordinator)?.scheduleHoverRefresh(in: self)
+    }
+}
+
 struct WebPreview: NSViewRepresentable {
     @ObservedObject var session: PreviewSession
 
@@ -41,13 +51,19 @@ struct WebPreview: NSViewRepresentable {
     func makeNSView(context: Context) -> WKWebView {
         let configuration = Self.configuration(websiteDataStore: session.websiteDataStore)
         // Let WebKit own scrolling, including macOS preferences and site CSS.
-        let webView = WKWebView(frame: .zero, configuration: configuration)
+        let webView = PreviewWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         webView.allowsMagnification = true
         webView.allowsBackForwardNavigationGestures = true
         context.coordinator.startObserving(webView)
-        session.attach(webView)
+        session.attach(webView, startsNavigation: false)
+        // SwiftUI creates this view during layout. Give AppKit a turn to attach
+        // it and present the native window before WebKit starts navigation.
+        DispatchQueue.main.async { [weak session, weak webView] in
+            guard let webView else { return }
+            session?.startPendingNavigation(in: webView)
+        }
         return webView
     }
 
@@ -58,8 +74,7 @@ struct WebPreview: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ webView: WKWebView, coordinator: Coordinator) {
-        coordinator.stopCursorHandling()
-        coordinator.cancelFileUpload()
+        coordinator.stopObserving()
         coordinator.cancelMediaPermissions(webView)
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
@@ -77,11 +92,15 @@ struct WebPreview: NSViewRepresentable {
         // Test seams keep real WebKit file selection and policy callbacks while
         // choosing temporary files without sending them to an external service.
         var makeFileUploadPanel: () -> NSOpenPanel = { NSOpenPanel() }
-        var openExternalURL: (URL) -> Void = { NSWorkspace.shared.open($0) }
+        var openExternalURL: (URL, URL) -> Void = { url, application in
+            let target = BrowserTarget.browser(name: application.deletingPathExtension().lastPathComponent,
+                                               applicationURL: application)
+            BrowserLaunchService().open(url, in: target) { _ in }
+        }
         private var fileUpload: FileUploadRequest?
-        private var cursorMonitor: Any?
         private var cursorWindowObservers: [NSObjectProtocol] = []
         private weak var cursorOwner: NSWindow?
+        private var isHoverRefreshScheduled = false
 
         /// Native hosting/field-editor cursor rectangles can cover WKWebView.
         /// WebKit refuses CSS cursor updates while AppKit owns such a rectangle.
@@ -98,10 +117,20 @@ struct WebPreview: NSViewRepresentable {
             if !window.acceptsMouseMovedEvents { window.acceptsMouseMovedEvents = true }
         }
 
-        /// The first document can appear beneath a stationary pointer. Prepare
-        /// AppKit's cursor state at activation and page load as well as on
-        /// mouse movement so WebKit can set its cursor on the first update.
-        private func refreshPointerState(in view: WKWebView) {
+        // A new document can appear under a stationary pointer without an
+        // AppKit mouse-enter or mouse-move. Feed the current position through
+        // normal dispatch once the focus or navigation update has settled.
+        func scheduleHoverRefresh(in view: WKWebView) {
+            guard !isHoverRefreshScheduled else { return }
+            isHoverRefreshScheduled = true
+            DispatchQueue.main.async { [weak self, weak view] in
+                guard let self else { return }
+                self.isHoverRefreshScheduled = false
+                if let view { self.refreshPointerState(in: view, alsoUpdateHover: true) }
+            }
+        }
+
+        private func refreshPointerState(in view: WKWebView, alsoUpdateHover: Bool = false) {
             guard session?.webView === view,
                   let window = view.window, window.isKeyWindow, window.isVisible else { return }
             if !window.acceptsMouseMovedEvents { window.acceptsMouseMovedEvents = true }
@@ -110,7 +139,25 @@ struct WebPreview: NSViewRepresentable {
                 restoreCursorRects()
                 return
             }
-            updateCursorOwnership(in: view, at: window.convertPoint(fromScreen: location))
+            let point = window.convertPoint(fromScreen: location)
+            updateCursorOwnership(in: view, at: point)
+            guard alsoUpdateHover, NSApp.isActive, NSEvent.pressedMouseButtons == 0,
+                  window.attachedSheet == nil, pageReceivesPointer(view, at: point),
+                  let event = NSEvent.mouseEvent(with: .mouseMoved, location: point,
+                    modifierFlags: NSEvent.modifierFlags, timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0)
+            else { return }
+            // AppKit can discard a queued move at the unchanged cursor position.
+            // Deliver the refresh to the receiver of WebKit's native tracking area.
+            let move = #selector(NSResponder.mouseMoved(with:))
+            let receiver = view.trackingAreas.first {
+                $0.options.contains([.mouseMoved, .mouseEnteredAndExited])
+            }?.owner as? NSObject
+            if let receiver, receiver.responds(to: move) {
+                receiver.perform(move, with: event)
+            } else {
+                NSApp.postEvent(event, atStart: false)
+            }
         }
 
         private func restoreCursorRects() {
@@ -128,11 +175,16 @@ struct WebPreview: NSViewRepresentable {
         }
 
         func stopCursorHandling() {
-            if let cursorMonitor { NSEvent.removeMonitor(cursorMonitor) }
             cursorWindowObservers.forEach(NotificationCenter.default.removeObserver)
             cursorWindowObservers.removeAll()
-            cursorMonitor = nil
             restoreCursorRects()
+        }
+
+        func stopObserving() {
+            stopCursorHandling()
+            observations.removeAll()
+            activeNavigation = nil
+            cancelFileUpload()
         }
 
         init(session: PreviewSession) {
@@ -140,7 +192,6 @@ struct WebPreview: NSViewRepresentable {
         }
 
         deinit {
-            if let cursorMonitor { NSEvent.removeMonitor(cursorMonitor) }
             cursorWindowObservers.forEach(NotificationCenter.default.removeObserver)
             cursorOwner?.enableCursorRects()
         }
@@ -216,30 +267,24 @@ struct WebPreview: NSViewRepresentable {
             if #available(macOS 27.0, *) { _ = NativeLocationProvider.install(in: webView.configuration.processPool) }
             stopCursorHandling()
             for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
-                         NSWindow.willBeginSheetNotification, NSWindow.didEndSheetNotification] {
+                         NSWindow.willBeginSheetNotification, NSWindow.didEndSheetNotification,
+                         NSApplication.didBecomeActiveNotification] {
                 let observer = NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self, weak webView] notification in
                     MainActor.assumeIsolated {
-                        guard let self, let webView, let window = webView.window,
-                              notification.object as? NSWindow === window else { return }
+                        guard let self, let webView, let window = webView.window else { return }
+                        if notification.name == NSApplication.didBecomeActiveNotification {
+                            if window.isKeyWindow { self.scheduleHoverRefresh(in: webView) }
+                            return
+                        }
+                        guard notification.object as? NSWindow === window else { return }
                         if notification.name == NSWindow.didResignKeyNotification || notification.name == NSWindow.willBeginSheetNotification {
                             self.restoreCursorRects()
                         } else {
-                            self.refreshPointerState(in: webView)
+                            self.scheduleHoverRefresh(in: webView)
                         }
                     }
                 }
                 cursorWindowObservers.append(observer)
-            }
-            cursorMonitor = NSEvent.addLocalMonitorForEvents(matching: [
-                .mouseMoved, .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
-                .mouseEntered, .mouseExited, .cursorUpdate, .scrollWheel
-            ]) { [weak self, weak webView] event in
-                guard let self, let webView else { return event }
-                if event.window === webView.window {
-                    if event.type == .leftMouseDown { self.dismissTranslationControls(for: event, in: webView) }
-                    self.updateCursorOwnership(in: webView, at: event.locationInWindow)
-                } else { self.restoreCursorRects() }
-                return event
             }
             observations = [
                 webView.observe(\.url, options: [.new]) { [weak self] webView, _ in
@@ -261,6 +306,21 @@ struct WebPreview: NSViewRepresentable {
                     self?.synchronize(webView)
                 }
             ]
+        }
+
+        func handlePointerEvent(_ event: NSEvent, in view: WKWebView) {
+            switch event.type {
+            case .mouseMoved, .mouseEntered, .mouseExited, .cursorUpdate, .scrollWheel,
+                 .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp:
+                if event.type == .leftMouseDown { dismissTranslationControls(for: event, in: view) }
+                if event.type == .mouseExited {
+                    refreshPointerState(in: view)
+                } else {
+                    updateCursorOwnership(in: view, at: event.locationInWindow)
+                }
+            default:
+                break
+            }
         }
 
         /// Observe the real hit view so drawer controls and language popovers
@@ -285,7 +345,7 @@ struct WebPreview: NSViewRepresentable {
             Task { @MainActor [weak self] in
                 guard let self, self.isCurrent(navigation) else { return }
                 self.session?.navigationDidCommit(in: webView)
-                self.refreshPointerState(in: webView)
+                self.scheduleHoverRefresh(in: webView)
             }
         }
 
@@ -293,9 +353,13 @@ struct WebPreview: NSViewRepresentable {
             guard isCurrent(navigation) else { return }
             synchronize(webView)
             session?.pageDidFinish(in: webView)
-            refreshPointerState(in: webView)
-            if let session, session.webView === webView, !session.isWelcome, session.siteData.isEnabled {
-                Task { @MainActor in await session.siteData.refresh() }
+            scheduleHoverRefresh(in: webView)
+            // WebKit can finish before the first layer update reaches AppKit.
+            // Recheck once if the pointer stayed over the newly painted page.
+            let pointer = NSEvent.mouseLocation
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self, weak webView] in
+                guard let self, let webView, self.isCurrent(navigation), NSEvent.mouseLocation == pointer else { return }
+                self.refreshPointerState(in: webView, alsoUpdateHover: true)
             }
         }
 
@@ -332,8 +396,13 @@ struct WebPreview: NSViewRepresentable {
             windowFeatures: WKWindowFeatures
         ) -> WKWebView? {
             guard let session, session.webView === webView, !session.isWelcome,
-                  navigationAction.targetFrame == nil,
-                  Self.canCreatePopup(for: navigationAction.request.url) else { return nil }
+                  navigationAction.targetFrame == nil else { return nil }
+            guard Self.canCreatePopup(for: navigationAction.request.url) else {
+                if let url = navigationAction.request.url {
+                    requestExternalApp(url, action: navigationAction, from: webView)
+                }
+                return nil
+            }
             // A new browsing context is an independent window, just as a browser
             // creates a tab. WebKit loads the supplied request exactly once.
             guard popupWindows.count < 8 else { return nil }
@@ -435,6 +504,42 @@ struct WebPreview: NSViewRepresentable {
             alert.beginSheetModal(for: window) { completion($0 == .alertFirstButtonReturn) }
         }
 
+        static func allowsExternalAppRequest(_ url: URL, type: WKNavigationType, sourceIsMain: Bool,
+                                             targetIsMain: Bool?, hasUserGesture: Bool) -> Bool {
+            type == .linkActivated && sourceIsMain && targetIsMain != false && hasUserGesture
+                && URLPolicy.canRequestExternalApp(url)
+        }
+
+        private func requestExternalApp(_ url: URL, action: WKNavigationAction, from webView: WKWebView) {
+            // Link activation alone includes scripted clicks. WebKit exposes the
+            // gesture separately through SPI. Without it, keep the link in the app.
+            let gesture = NSSelectorFromString("_isUserInitiated")
+            guard URLPolicy.canRequestExternalApp(url), action.responds(to: gesture),
+                  Self.allowsExternalAppRequest(url, type: action.navigationType, sourceIsMain: action.sourceFrame.isMainFrame,
+                                                targetIsMain: action.targetFrame?.isMainFrame,
+                                                hasUserGesture: action.value(forKey: NSStringFromSelector(gesture)) as? Bool == true),
+                  let session, session.isActive, !session.isWelcome, session.webView === webView,
+                  let sourceURL = webView.url, URLPolicy.canPreview(sourceURL), let host = sourceURL.host,
+                  let window = webView.window, window.isVisible, window.attachedSheet == nil,
+                  let appURL = NSWorkspace.shared.urlForApplication(toOpen: url) else { return }
+
+            let alert = NSAlert()
+            let name = appURL.deletingPathExtension().lastPathComponent
+            alert.messageText = L("Open %@?", name)
+            alert.informativeText = L("A link on %@ asks to open another app.", host)
+            alert.addButton(withTitle: L("Cancel"))
+            alert.addButton(withTitle: L("Open in %@", name))
+            let navigationID = session.navigationID
+            let navigation = activeNavigation
+            alert.beginSheetModal(for: window) { [weak self, weak webView, weak window] response in
+                guard response == .alertSecondButtonReturn, let self, let webView, let window, window.isVisible,
+                      let session = self.session, session.isActive, !session.isWelcome, session.webView === webView,
+                      session.navigationID == navigationID, self.activeNavigation === navigation,
+                      webView.window === window, webView.url == sourceURL else { return }
+                self.openExternalURL(url, appURL)
+            }
+        }
+
         func webView(
             _ webView: WKWebView,
             decidePolicyFor navigationAction: WKNavigationAction,
@@ -472,13 +577,9 @@ struct WebPreview: NSViewRepresentable {
                     session?.prepareNavigation(navigationAction.request, in: webView)
                 }
                 decisionHandler(.allow)
-            } else if url.isFileURL {
-                // A drop outside a file input/drop zone must not open a local
-                // file in another application or replace the website with it.
-                decisionHandler(.cancel)
             } else {
                 decisionHandler(.cancel)
-                openExternalURL(url)
+                requestExternalApp(url, action: navigationAction, from: webView)
             }
         }
 
@@ -521,7 +622,8 @@ struct WebPreview: NSViewRepresentable {
         }
 
         func synchronize(_ webView: WKWebView) {
-            Task { @MainActor [weak self] in
+            Task { @MainActor [weak self, weak webView] in
+                guard let webView else { return }
                 self?.session?.synchronize(from: webView)
             }
         }
@@ -530,8 +632,8 @@ struct WebPreview: NSViewRepresentable {
             let nsError = error as NSError
             guard !(nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled),
                   !(nsError.domain == "WebKitErrorDomain" && nsError.code == 102) else { return }
-            Task { @MainActor [weak self] in
-                guard let self, self.isCurrent(navigation), self.session?.webView === webView else { return }
+            Task { @MainActor [weak self, weak webView] in
+                guard let self, let webView, self.isCurrent(navigation), self.session?.webView === webView else { return }
                 self.session?.navigationDidFail(in: webView, error: nsError)
             }
         }

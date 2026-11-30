@@ -43,15 +43,20 @@ enum WelcomeStep: Int, CaseIterable {
 
 struct WelcomeView: View {
     @ObservedObject private var language = AppLanguage.shared
+    @ObservedObject private var searchSettings: SearchSettings
     @ObservedObject var model: AppModel
-    @ObservedObject private var data: SiteDataService
     @Environment(\.colorScheme) private var colorScheme
     @State private var step: WelcomeStep
-    @State private var confirmsDeletingData = false
+    @State private var selectedMode: WelcomeMode?
+    @State private var isApplyingMode = false
+    @State private var confirmsQuickPreview = false
+    @FocusState private var focusedMode: WelcomeMode?
+    private let closeModePicker: (() -> Void)?
 
-    init(model: AppModel, initialStep: WelcomeStep = .introduction) {
+    init(model: AppModel, initialStep: WelcomeStep = .introduction, closeModePicker: (() -> Void)? = nil) {
         self.model = model
-        data = model.siteData
+        self.searchSettings = model.searchSettings
+        self.closeModePicker = closeModePicker
         _step = State(initialValue: initialStep)
     }
 
@@ -73,10 +78,20 @@ struct WelcomeView: View {
             }
             Divider()
             HStack(spacing: 14) {
-                if step == .ready {
+                if let closeModePicker {
+                    Button(L("Cancel"), action: closeModePicker).keyboardShortcut(.cancelAction)
+                        .disabled(isApplyingMode)
+                    Spacer()
+                    Button(L("Apply Mode"), action: advance)
+                        .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                        .disabled(selectedMode == nil || isApplyingMode)
+                        .accessibilityIdentifier("settings-apply-mode")
+                } else if step == .ready {
                     Spacer()
                     Button(L("Open Settings")) { model.showSettings(page: .general) }
-                    Button(L("Open Quick Search"), action: model.openQuickSearch)
+                    if searchSettings.isEnabled {
+                        Button(L("Open Quick Search"), action: model.openQuickSearch)
+                    }
                     Button(L("Open Example Page")) {
                         model.showPreview(url: URL(string: "https://example.com/")!)
                     }
@@ -85,6 +100,7 @@ struct WelcomeView: View {
                     Button(L(step == .introduction ? "Skip" : "Back")) {
                         step = step == .introduction ? .setup : (step == .tutorial ? .introduction : .tutorial)
                     }.buttonStyle(.plain).foregroundStyle(.secondary)
+                        .disabled(isApplyingMode)
                     Spacer()
                     HStack(spacing: 6) {
                         ForEach(0..<3) { index in
@@ -95,9 +111,10 @@ struct WelcomeView: View {
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel(L("%d of %d", step.rawValue + 1, 3))
                     Spacer()
-                    Button(L(step == .introduction ? "Try It" : step == .tutorial ? "Continue" : "Get Started")) {
-                        step = WelcomeStep(rawValue: step.rawValue + 1) ?? .ready
-                    }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                    Button(L(step == .introduction ? "Try It" : step == .tutorial ? "Continue" : "Get Started"),
+                           action: advance)
+                        .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                        .disabled(step == .setup && (selectedMode == nil || isApplyingMode))
                 }
             }
             .controlSize(.large)
@@ -107,22 +124,27 @@ struct WelcomeView: View {
         .background(colorScheme == .dark ? Color(red: 0.08, green: 0.10, blue: 0.14) : Color(red: 0.96, green: 0.97, blue: 0.99))
         .environment(\.locale, Locale(identifier: language.code))
         .toolbar {
-            ToolbarItem(placement: .automatic) {
-                Picker(L("Language"), selection: Binding(get: { language.selection }, set: model.setLanguage)) {
-                    Text(L("Same as macOS")).tag("system")
-                    Text("Русский").tag("ru")
-                    Text("English").tag("en")
-                }.labelsHidden().fixedSize()
+            if closeModePicker == nil {
+                ToolbarItem(placement: .automatic) {
+                    Picker(L("Language"), selection: Binding(get: { language.selection }, set: model.setLanguage)) {
+                        Text(L("Same as macOS")).tag("system")
+                        Text("Русский").tag("ru")
+                        Text("English").tag("en")
+                    }.labelsHidden().fixedSize()
+                }
             }
         }
-        .alert(L("Turn off saving and delete website data?"), isPresented: $confirmsDeletingData) {
+        .alert(L("Switch to Quick Preview?"), isPresented: $confirmsQuickPreview) {
             Button(L("Cancel"), role: .cancel) {}
-            Button(L("Turn off and delete"), role: .destructive) { Task { await model.setSavesSiteData(false) } }
+            Button(L("Delete and Continue"), role: .destructive, action: applySelectedMode)
         } message: {
-            Text(L("The current preview will close. You may need to sign in again. This does not affect your other browsers."))
+            Text(quickPreviewWarning)
         }
+        .interactiveDismissDisabled(isApplyingMode)
         .onExitCommand {
-            if step == .tutorial { step = .setup }
+            guard !isApplyingMode else { return }
+            if let closeModePicker { closeModePicker() }
+            else if step == .tutorial { step = .setup }
             else { model.closeWelcome() }
         }
     }
@@ -148,41 +170,123 @@ struct WelcomeView: View {
 
     private var setup: some View {
         VStack(alignment: .leading, spacing: 16) {
-            heading("Start using Linklet", "You can change these settings later.")
-            WelcomeArtwork(.setup, height: 150) {
-                WelcomeSymbolIllustration(primary: "lock.shield", leading: "link", trailing: "safari")
+            heading("Choose a Linklet mode", "You can change these settings later.")
+            HStack(alignment: .top, spacing: 12) {
+                ForEach(WelcomeMode.allCases, content: modeCard)
             }
-            VStack(alignment: .leading, spacing: 0) {
-                DefaultBrowserSetting(model: model)
-                    .labeledContentStyle(WelcomeSettingsRowStyle())
+            .disabled(isApplyingMode)
+            if closeModePicker == nil {
+                DefaultBrowserSetting(model: model, isInWelcome: true)
                     .padding(16)
-                Divider().padding(.horizontal, 16)
-                LabeledContent {
-                    Toggle(L("Save website data"), isOn: Binding(get: { data.isEnabled }, set: { enabled in
-                        if enabled { Task { await model.setSavesSiteData(true) } }
-                        else { confirmsDeletingData = true }
-                    }))
-                    .labelsHidden().toggleStyle(.switch).disabled(data.isBusy)
-                } label: {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(L("Save website data"))
-                        Text(L("Stay signed in and keep website preferences.")).font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                .labeledContentStyle(WelcomeSettingsRowStyle())
-                .padding(16)
+                    .welcomeCard()
+            } else if selectedMode == .browser, !model.siteData.isEnabled, model.windowRegistry.hasWindows {
+                Text(L("Open preview windows will close when website data saving is enabled."))
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            .welcomeCard()
-            Text(L(data.isEnabled
-                ? "Website data is stored on this Mac. History has a separate setting."
-                : "Website data is temporary. History has a separate setting."))
-                .font(.caption).foregroundStyle(.secondary)
-            Label(L("Find settings and this introduction in the Linklet menu bar icon."), systemImage: "menubar.arrow.up.rectangle")
-                .font(.callout).foregroundStyle(.secondary)
             if let message = model.statusMessage {
                 Text(message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             }
         }
+    }
+
+    private func modeCard(_ mode: WelcomeMode) -> some View {
+        let isBrowser = mode == .browser
+        let isSelected = selectedMode == mode
+        return Button {
+            selectedMode = mode
+        } label: {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 11) {
+                    Image(systemName: isBrowser ? "macwindow.on.rectangle" : "macwindow")
+                        .font(.system(size: 24, weight: .medium))
+                        .frame(width: 32, height: 32)
+                        .overlay(alignment: .bottom) {
+                            if !isBrowser {
+                                Image(systemName: "bolt.fill").font(.system(size: 9)).offset(y: -5)
+                            }
+                        }
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(mode.title)
+                            .font(.system(size: 17, weight: .semibold))
+                        Text(L(isBrowser ? "For everyday browsing" : "For one-off links"))
+                            .font(.callout)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
+                        .font(.system(size: 16))
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                        .accessibilityHidden(true)
+                }
+                .frame(minHeight: 56, alignment: .topLeading)
+                Divider()
+                modeDetail("Website Data", isBrowser
+                    ? "Sign-ins and preferences are saved on this Mac." : "Sign-ins and preferences are temporary.")
+                Divider()
+                modeDetail("History", isBrowser ? "Visited pages are saved." : "No browsing history.")
+                Divider()
+                modeDetail("Windows", isBrowser
+                    ? "A separate window for each link. Windows stay open."
+                    : "One window. Closes when you switch to another app.")
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .welcomeCard(isSelected: isSelected)
+            .overlay {
+                if focusedMode == mode {
+                    RoundedRectangle(cornerRadius: 15)
+                        .strokeBorder(Color.accentColor, lineWidth: 2)
+                        .allowsHitTesting(false)
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 15))
+        }
+        .buttonStyle(.plain)
+        .focused($focusedMode, equals: mode)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityIdentifier(isBrowser ? "mode-browser" : "mode-quick-preview")
+    }
+
+    private func modeDetail(_ title: String, _ detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(L(title)).font(.callout.weight(.semibold)).foregroundStyle(.secondary)
+            Text(L(detail)).font(.body).fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(minHeight: 52, alignment: .topLeading)
+    }
+
+    private func advance() {
+        guard step == .setup else {
+            step = WelcomeStep(rawValue: step.rawValue + 1) ?? .ready
+            return
+        }
+        guard let selectedMode, !isApplyingMode else { return }
+        if selectedMode == .quickPreview, model.siteData.isEnabled || !model.linkLibrary.recentLinks.isEmpty {
+            confirmsQuickPreview = true
+        } else {
+            applySelectedMode()
+        }
+    }
+
+    private func applySelectedMode() {
+        guard let selectedMode, !isApplyingMode else { return }
+        isApplyingMode = true
+        Task {
+            await model.applyWelcomeMode(selectedMode)
+            isApplyingMode = false
+            if let closeModePicker { closeModePicker() }
+            else { step = .ready }
+        }
+    }
+
+    private var quickPreviewWarning: String {
+        if model.siteData.isEnabled {
+            return L(model.linkLibrary.recentLinks.isEmpty
+                ? "Saved website data will be deleted and preview windows will close."
+                : "Saved website data and browsing history will be deleted. Preview windows will close.")
+        }
+        return L("Your browsing history will be cleared. This cannot be undone.")
     }
 
     private var ready: some View {
@@ -231,16 +335,6 @@ struct WelcomeView: View {
         }
         .frame(maxWidth: .infinity, minHeight: 110, alignment: .topLeading)
         .padding(12).welcomeCard()
-    }
-}
-
-private struct WelcomeSettingsRowStyle: LabeledContentStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        HStack(spacing: 18) {
-            configuration.label
-                .frame(maxWidth: .infinity, alignment: .leading)
-            configuration.content
-        }
     }
 }
 

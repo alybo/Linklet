@@ -48,7 +48,7 @@ final class PageFindController: NSObject, ObservableObject {
 
     func attach(_ view: WKWebView) {
         if webView === view { return }
-        detach()
+        if webView != nil { detach() }
         webView = view
         PageFindHighlighter.shared.attach(view, owner: self)
         // Public WKFindResult only exposes a Bool. Isolate the optional native

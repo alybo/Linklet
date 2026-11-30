@@ -31,6 +31,63 @@ final class SiteDataTests: XCTestCase {
         HTTPCookie(properties: [.domain: domain, .path: "/", .name: "session", .value: "fixture", .expires: Date().addingTimeInterval(86400 * 365)])!
     }
 
+    func testWelcomeModesApplyAndRestorePreferences() async {
+        let blocker = AdBlockService(defaults: defaults, automaticUpdates: false)
+        let model = AppModel(defaults: defaults, siteData: data, adBlockService: blocker, discoverTargets: { [] })
+        XCTAssertFalse(data.hasChosenMode)
+        XCTAssertEqual(model.linkLibrary.historyMode, .session)
+
+        await model.applyWelcomeMode(.quickPreview)
+        XCTAssertTrue(data.hasChosenMode)
+        XCTAssertFalse(data.isEnabled)
+        XCTAssertFalse(model.opensLinksInNewWindows)
+        XCTAssertEqual(model.previewWindowBehavior, .hide)
+        XCTAssertEqual(model.linkLibrary.historyMode, .disabled)
+
+        let url = URL(string: "https://example.org")!
+        model.linkLibrary.recordVisit(url, title: "Private page")
+        let privateRevision = model.linkLibrary.historyRevision
+        model.linkLibrary.recordClosing(url, title: "Private page", position: .top, revision: privateRevision)
+        XCTAssertTrue(model.linkLibrary.recentLinks.isEmpty)
+        XCTAssertEqual(LinkLibrary(defaults: defaults).historyMode, .disabled)
+
+        await model.applyWelcomeMode(.browser)
+        XCTAssertTrue(data.isEnabled)
+        XCTAssertTrue(data.dataStore === store)
+        XCTAssertTrue(model.opensLinksInNewWindows)
+        XCTAssertEqual(model.previewWindowBehavior, .keepOpen)
+        XCTAssertEqual(model.linkLibrary.historyMode, .saved)
+        model.linkLibrary.recordClosing(url, title: "Private page", position: .top, revision: privateRevision)
+        XCTAssertTrue(model.linkLibrary.recentLinks.isEmpty)
+        model.linkLibrary.recordVisit(url, title: "Saved page")
+        model.linkLibrary.flushHistory()
+
+        let restoredData = SiteDataService(defaults: defaults, persistentStore: store)
+        let restored = AppModel(defaults: defaults, siteData: restoredData, adBlockService: blocker, discoverTargets: { [] })
+        XCTAssertTrue(restoredData.isEnabled)
+        XCTAssertTrue(restored.opensLinksInNewWindows)
+        XCTAssertEqual(restored.previewWindowBehavior, .keepOpen)
+        XCTAssertEqual(restored.linkLibrary.historyMode, .saved)
+        XCTAssertEqual(restored.linkLibrary.recentLinks.first?.title, "Saved page")
+    }
+
+    func testWelcomeQuickPreviewClearsPreviouslySavedDataAndHistory() async {
+        let blocker = AdBlockService(defaults: defaults, automaticUpdates: false)
+        let model = AppModel(defaults: defaults, siteData: data, adBlockService: blocker, discoverTargets: { [] })
+        await model.applyWelcomeMode(.browser)
+        await store.httpCookieStore.setCookie(cookie("example.org"))
+        model.linkLibrary.recordVisit(URL(string: "https://example.org")!, title: "Saved page")
+        model.linkLibrary.flushHistory()
+        XCTAssertNotNil(defaults.data(forKey: "recentLinks"))
+
+        await model.applyWelcomeMode(.quickPreview)
+        let cookies = await store.httpCookieStore.allCookies()
+        XCTAssertTrue(cookies.isEmpty)
+        XCTAssertFalse(data.isEnabled)
+        XCTAssertTrue(model.linkLibrary.recentLinks.isEmpty)
+        XCTAssertNil(defaults.data(forKey: "recentLinks"))
+    }
+
     func testTemporarySessionEndsOnCloseAndUsesNewStore() async throws {
         XCTAssertFalse(data.isEnabled)
         XCTAssertFalse(data.hasChosenMode)
@@ -158,24 +215,24 @@ final class SiteDataTests: XCTestCase {
         XCTAssertFalse(SiteDataService.isExpired(lastActivity: now.addingTimeInterval(3600), days: 30, now: now))
     }
 
-    func testManualBrowserOrderSurvivesAutoSortAndDiscovery() {
+    func testManualBrowserOrderSurvivesAutoSortAndDiscovery() async {
         let browsers = ["A", "B", "C"].map { BrowserTarget.browser(name: $0, applicationURL: URL(fileURLWithPath: "/Applications/\($0).app")) }
         let model = AppModel(defaults: defaults, siteData: data, discoverTargets: { browsers })
-        model.refreshTargets()
+        await model.refreshTargets()
         model.setSortTargetsByUsage(false)
         model.moveTarget(browsers[2].id, before: browsers[0].id)
         XCTAssertEqual(model.visibleTargets.map(\.displayName), ["C", "A", "B"])
         model.setSortTargetsByUsage(true)
         model.moveTarget(browsers[0].id, before: browsers[2].id)
         model.setSortTargetsByUsage(false)
-        model.refreshTargets()
+        await model.refreshTargets(force: true)
         XCTAssertEqual(model.visibleTargets.map(\.displayName), ["C", "A", "B"])
         model.setTargetVisible(browsers[2], isVisible: false)
         XCTAssertEqual(model.preferredTarget?.displayName, "A")
         model.resetTargetUsage()
         model.setTargetVisible(browsers[2], isVisible: true)
         let restored = AppModel(defaults: defaults, siteData: data, discoverTargets: { browsers.reversed() })
-        restored.refreshTargets()
+        await restored.refreshTargets()
         XCTAssertEqual(restored.visibleTargets.map(\.displayName), ["C", "A", "B"])
     }
 
@@ -222,16 +279,15 @@ final class SiteDataTests: XCTestCase {
         XCTAssertTrue(savedData.hasChosenMode)
     }
 
-    func testSettingsNavigationMigratesOldSections() {
-        defaults.set("sidebar", forKey: "settingsPage")
-        XCTAssertEqual(AppModel(defaults: defaults, siteData: data).settingsPage, .windows)
-        defaults.set("browsers", forKey: "settingsPage")
-        XCTAssertEqual(AppModel(defaults: defaults, siteData: data).settingsPage, .search)
-        defaults.set("sites", forKey: "settingsPage")
-        XCTAssertEqual(AppModel(defaults: defaults, siteData: data).settingsPage, .sites)
+    func testSettingsNavigationRestoresSplitAndExistingSections() {
+        for page in [SettingsPage.sidebar, .browsers, .windows, .search, .sites] {
+            defaults.set(page.rawValue, forKey: "settingsPage")
+            XCTAssertEqual(AppModel(defaults: defaults, siteData: data).settingsPage, page)
+        }
+        XCTAssertEqual(SettingsPage.restoring("unknown"), .general)
     }
 
-    func testSettingsSupportLinksFollowTheSystemBrowserInsteadOfThePreferredTarget() throws {
+    func testSettingsSupportLinksFollowTheSystemBrowserInsteadOfThePreferredTarget() async throws {
         let arc = BrowserTarget.browser(name: "Arc", applicationURL: URL(fileURLWithPath: "/Applications/Arc.app"))
         var defaultApplicationURL = Bundle.main.bundleURL
         var systemOpened: [URL] = []
@@ -241,7 +297,7 @@ final class SiteDataTests: XCTestCase {
         })
         let model = AppModel(defaults: defaults, siteData: data, defaultBrowserService: browserService, discoverTargets: { [arc] })
         defer { model.closeAllWindows() }
-        model.refreshTargets()
+        await model.refreshTargets()
         XCTAssertEqual(model.preferredTarget?.id, arc.id)
 
         let localSupport = try XCTUnwrap(URL(string: "http://127.0.0.1:9/support"))
@@ -258,10 +314,10 @@ final class SiteDataTests: XCTestCase {
         XCTAssertEqual(model.previewSession.originalURL, localSupport)
     }
 
-    func testExplicitBrowserChoiceSurvivesSortingHidingAndRestart() {
+    func testExplicitBrowserChoiceSurvivesSortingHidingAndRestart() async {
         let browsers = ["A", "B", "C"].map { BrowserTarget.browser(name: $0, applicationURL: URL(fileURLWithPath: "/Applications/\($0).app")) }
         let model = AppModel(defaults: defaults, siteData: data, discoverTargets: { browsers })
-        model.refreshTargets()
+        await model.refreshTargets()
         XCTAssertEqual(model.preferredTargetID, browsers.first?.id)
         model.setPreferredTarget(browsers[2].id)
         model.setSortTargetsByUsage(false)
@@ -273,7 +329,7 @@ final class SiteDataTests: XCTestCase {
         XCTAssertNotEqual(model.preferredTarget?.id, browsers[2].id)
         model.setTargetVisible(browsers[2], isVisible: true)
         let restored = AppModel(defaults: defaults, siteData: data, discoverTargets: { browsers.reversed() })
-        restored.refreshTargets()
+        await restored.refreshTargets()
         XCTAssertEqual(restored.preferredTarget?.id, browsers[2].id)
     }
 
@@ -462,8 +518,8 @@ final class SiteDataTests: XCTestCase {
         let probe = SettingsDiscoveryProbe()
         let model = AppModel(defaults: defaults, siteData: data, discoverTargets: { [] },
                              discoverTargetsAsync: { await probe.load() })
-        async let first: Void = model.refreshTargetsForSettings()
-        async let second: Void = model.refreshTargetsForSettings()
+        async let first: Void = model.refreshTargets()
+        async let second: Void = model.refreshTargets()
         try await Task.sleep(for: .milliseconds(20))
         XCTAssertTrue(model.isRefreshingTargets, "MainActor must remain responsive while discovery is pending")
         _ = await (first, second)
@@ -471,6 +527,12 @@ final class SiteDataTests: XCTestCase {
         XCTAssertEqual(calls, 1)
         XCTAssertFalse(model.isRefreshingTargets)
         XCTAssertEqual(model.targets.first?.displayName, "Fixture browser")
+        await model.refreshTargets()
+        let cachedCalls = await probe.calls
+        XCTAssertEqual(cachedCalls, 1)
+        await model.refreshTargets(force: true)
+        let refreshedCalls = await probe.calls
+        XCTAssertEqual(refreshedCalls, 2)
     }
 
     func testStatusIconUsesRequestedMenuBarDimensions() throws {
@@ -496,7 +558,13 @@ final class SiteDataTests: XCTestCase {
         let submenu = try XCTUnwrap(root.submenu)
         XCTAssertEqual(submenu.items.count, 1)
         XCTAssertEqual(submenu.items[0].representedObject as? UUID, session.windowID)
+        model.searchSettings.setPanelDesign(.floating)
+        model.openQuickSearch()
+        defer { model.closeAllWindows() }
+        let search = try XCTUnwrap(model.quickSearchWindow)
+        XCTAssertTrue(search.isVisible)
         submenu.performActionForItem(at: 0)
+        XCTAssertFalse(search.isVisible)
         XCTAssertEqual(model.windowRegistry.lastActiveWindowID, session.windowID)
         XCTAssertEqual(session.originalURL, original)
         XCTAssertNil(session.webView, "Activating a menu item must not create or reload a WebKit page")
@@ -507,12 +575,37 @@ final class SiteDataTests: XCTestCase {
         XCTAssertFalse(try XCTUnwrap(controller.menu.items.first { $0.identifier?.rawValue == "Linklet.Menu.windows" }).isEnabled)
     }
 
+    func testWelcomeModeSetupAppearance() async throws {
+        let previousLanguage = AppLanguage.shared.selection
+        defer { AppLanguage.shared.set(previousLanguage) }
+        let blocker = AdBlockService(defaults: defaults, automaticUpdates: false)
+        let model = AppModel(defaults: defaults, siteData: data, adBlockService: blocker, discoverTargets: { [] })
+        let size = NSSize(width: 680, height: 590)
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        for (code, appearance) in [("ru", NSAppearance.Name.aqua), ("en", .darkAqua)] {
+            AppLanguage.shared.set(code)
+            window.title = L("Welcome to Linklet")
+            window.appearance = NSAppearance(named: appearance)
+            let host = NSHostingView(rootView: WelcomeView(model: model, initialStep: .setup))
+            host.sizingOptions = []
+            window.contentView = host
+            window.setContentSize(size)
+            try await Task.sleep(for: .milliseconds(150))
+            try snapshot(window, name: "welcome-mode-\(code)")
+        }
+        XCTAssertFalse(data.hasChosenMode)
+        XCTAssertEqual(model.linkLibrary.historyMode, .session)
+    }
+
     func testSettingsAndOnboardingSnapshots() async throws {
         let previousLanguage = AppLanguage.shared.selection
         defer { AppLanguage.shared.set(previousLanguage) }
         AppLanguage.shared.set("ru")
         let model = AppModel(defaults: defaults, siteData: data)
-        model.refreshTargets()
+        await model.refreshTargets()
         await data.setEnabled(true)
         await store.httpCookieStore.setCookie(cookie("example.org"))
         data.recordVisit(URL(string: "https://example.org")!)

@@ -148,11 +148,13 @@ final class SearchHotKey {
 final class SearchSettings: ObservableObject {
     private enum PreferenceKey {
         static let favoriteSites = "favoriteSites"
+        static let isEnabled = "quickSearchEnabled"
         static let showsFavoriteSites = "showsFavoriteSites"
         static let panelDesign = "searchPanelDesign"
         static let showsEngineIcon = "showsSearchEngineIcon"
     }
 
+    @Published private(set) var isEnabled: Bool
     @Published private(set) var engine: SearchEngine
     @Published private(set) var shortcut: SearchShortcut?
     @Published private(set) var panelDesign: SearchPanelDesign
@@ -165,16 +167,25 @@ final class SearchSettings: ObservableObject {
     var bookmarksChanged: (() -> Void)?
     var moveOrganizedBookmark: ((UUID, UUID?) -> Void)?
     private var iconVersions: [String: Int] = [:]
-    private var iconRequests: [String: Task<Void, Never>] = [:]
+    private struct IconRequest {
+        let pageIcons: [URL]
+        let task: Task<Void, Never>
+    }
+    private var iconRequests: [String: IconRequest] = [:]
     private var attemptedIcons = Set<String>()
-    private let fetchIcon: (URL) async throws -> Data
+    private let fetchIcon: (URL, [URL]) async throws -> Data
     private let defaults: UserDefaults
     private let hotKey = SearchHotKey()
     private var isStarted = false
 
-    init(defaults: UserDefaults, fetchIcon: @escaping (URL) async throws -> Data = FavoriteSiteIconService.fetch) {
+    convenience init(defaults: UserDefaults, fetchIcon: @escaping (URL) async throws -> Data) {
+        self.init(defaults: defaults, fetchIcon: { url, _ in try await fetchIcon(url) })
+    }
+
+    init(defaults: UserDefaults, fetchIcon: @escaping (URL, [URL]) async throws -> Data = FavoriteSiteIconService.fetch) {
         self.fetchIcon = fetchIcon
         self.defaults = defaults
+        isEnabled = defaults.object(forKey: PreferenceKey.isEnabled) as? Bool ?? true
         engine = SearchEngine(rawValue: defaults.string(forKey: "searchEngine") ?? "") ?? .google
         panelDesign = defaults.string(forKey: PreferenceKey.panelDesign)
             .flatMap(SearchPanelDesign.init(rawValue:)) ?? .floating
@@ -200,6 +211,18 @@ final class SearchSettings: ObservableObject {
         hotKey.action = action
         isStarted = true
         resumeShortcut()
+    }
+
+    func setEnabled(_ enabled: Bool) {
+        guard isEnabled != enabled else { return }
+        isEnabled = enabled
+        defaults.set(enabled, forKey: PreferenceKey.isEnabled)
+        if enabled {
+            resumeShortcut()
+        } else {
+            suspendShortcut()
+            shortcutError = nil
+        }
     }
 
     func setEngine(_ engine: SearchEngine) {
@@ -271,9 +294,25 @@ final class SearchSettings: ObservableObject {
         return iconVersions[origin] ?? favoriteSites.first(where: { Self.iconOrigin($0.url) == origin })?.faviconVersion
     }
 
-    func ensureIcon(for url: URL, refresh: Bool = false) async {
-        guard let origin = Self.iconOrigin(url), let originURL = URL(string: origin) else { return }
-        if let request = iconRequests[origin] { await request.value; return }
+    func bookmarkIconTarget(for loadedURL: URL, incomingURL: URL?) -> URL? {
+        for candidate in [loadedURL, incomingURL].compactMap({ $0 }) {
+            if let origin = Self.iconOrigin(candidate),
+               favoriteSites.contains(where: { Self.iconOrigin($0.url) == origin }) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    func ensureIcon(for url: URL, refresh: Bool = false, pageIcons: [URL] = []) async {
+        guard !Task.isCancelled, let origin = Self.iconOrigin(url), let originURL = URL(string: origin) else { return }
+        while let request = iconRequests[origin] ?? (iconRequests.count >= 4 ? iconRequests.values.first : nil) {
+            let sameOrigin = iconRequests[origin] != nil
+            await request.task.value
+            // A request from an unopened row only knows the site's root.
+            if Task.isCancelled || (sameOrigin && (pageIcons.isEmpty || request.pageIcons == pageIcons)) { return }
+        }
+        guard !Task.isCancelled else { return }
         let needsUpgrade = iconData(for: url) == nil || (iconVersion(for: url) ?? 0) < FavoriteSiteIconService.pipelineVersion
         guard refresh || (needsUpgrade && !attemptedIcons.contains(origin)) else { return }
         attemptedIcons.insert(origin)
@@ -282,8 +321,14 @@ final class SearchSettings: ObservableObject {
         let ids = favoriteSites.filter { Self.iconOrigin($0.url) == origin }.map(\.id)
         loadingFavoriteIconIDs.formUnion(ids)
         let request = Task { [weak self, fetchIcon] in
-            guard let data = try? await fetchIcon(originURL), let self else { return }
-            if self.siteIcons.count >= 256, let key = self.siteIcons.keys.first {
+            let data = try? await fetchIcon(originURL, pageIcons)
+            guard let self else { return }
+            defer {
+                self.iconRequests.removeValue(forKey: origin)
+                self.loadingFavoriteIconIDs.subtract(ids)
+            }
+            guard let data else { return }
+            if self.siteIcons[origin] == nil, self.siteIcons.count >= 256, let key = self.siteIcons.keys.first {
                 self.siteIcons.removeValue(forKey: key)
                 self.iconVersions.removeValue(forKey: key)
                 self.attemptedIcons.remove(key)
@@ -300,10 +345,8 @@ final class SearchSettings: ObservableObject {
                 self.persistFavoriteSites()
             }
         }
-        iconRequests[origin] = request
+        iconRequests[origin] = IconRequest(pageIcons: pageIcons, task: request)
         await request.value
-        iconRequests.removeValue(forKey: origin)
-        loadingFavoriteIconIDs.subtract(ids)
     }
 
     func loadFavoriteIcon(for site: FavoriteSite) {
@@ -367,7 +410,7 @@ final class SearchSettings: ObservableObject {
 
     @discardableResult
     func setShortcut(_ value: SearchShortcut?) -> Bool {
-        if isStarted && !hotKey.register(value) {
+        if isStarted && isEnabled && !hotKey.register(value) {
             _ = hotKey.register(shortcut)
             shortcutError = L("This shortcut is unavailable. Choose another combination.")
             return false
@@ -381,7 +424,7 @@ final class SearchSettings: ObservableObject {
 
     func suspendShortcut() { hotKey.unregister() }
     func resumeShortcut() {
-        guard isStarted else { return }
+        guard isStarted, isEnabled else { return }
         shortcutError = hotKey.register(shortcut) ? nil : L("This shortcut is unavailable. Choose another combination.")
     }
 }

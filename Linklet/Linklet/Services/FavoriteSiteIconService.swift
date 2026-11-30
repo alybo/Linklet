@@ -18,7 +18,7 @@ enum FavoriteSiteIconService {
         let data: Data
         let pixelSize: Int
     }
-    static func fetch(for siteURL: URL) async throws -> Data {
+    static func fetch(for siteURL: URL, pageIcons: [URL] = []) async throws -> Data {
         guard URLPolicy.canPreview(siteURL), var components = URLComponents(url: siteURL, resolvingAgainstBaseURL: false) else {
             throw FavoriteSiteIconError.unavailable
         }
@@ -32,40 +32,55 @@ enum FavoriteSiteIconService {
         guard let conventionalURL = components.url else { throw FavoriteSiteIconError.unavailable }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpShouldSetCookies = false
+        configuration.urlCredentialStorage = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = 10
-        let session = URLSession(configuration: configuration)
-        defer { session.invalidateAndCancel() }
+        configuration.timeoutIntervalForResource = 15
+        if let icon = await bestDeclaredIcon(pageIcons, configuration: configuration) { return icon.data }
         var best: PreparedIcon?
-        if let response = try? await download(conventionalURL, session: session, accept: "image/*") {
+        if let response = try? await download(conventionalURL, configuration: configuration, accept: "image/*") {
             best = try? prepare(response.data)
         }
         // Revalidate declared icons too: a site can change their address while /favicon.ico stays the same.
-        if let response = try? await download(homeURL, session: session, accept: "text/html"),
+        if let response = try? await download(homeURL, configuration: configuration, accept: "text/html"),
            let html = String(data: response.data, encoding: .utf8) {
-            for url in declaredIcons(in: html, baseURL: response.url).prefix(4) {
-                if let response = try? await download(url, session: session, accept: "image/*"),
-                   let candidate = try? prepare(response.data) {
-                    if candidate.pixelSize >= (best?.pixelSize ?? 0) { best = candidate }
-                    if candidate.pixelSize >= 128 { break }
-                }
+            if let candidate = await bestDeclaredIcon(declaredIcons(in: html, baseURL: response.url), configuration: configuration),
+               candidate.pixelSize >= (best?.pixelSize ?? 0) {
+                best = candidate
             }
         }
+        try Task.checkCancellation()
         guard let best else { throw FavoriteSiteIconError.unavailable }
         return best.data
     }
 
-    private static func download(_ url: URL, session: URLSession, accept: String) async throws -> (data: Data, url: URL) {
+    private static func bestDeclaredIcon(_ urls: [URL], configuration: URLSessionConfiguration) async -> PreparedIcon? {
+        var visited = Set<URL>()
+        let candidates = urls.filter { URLPolicy.canPreview($0) && $0.user == nil && $0.password == nil && visited.insert($0).inserted }
+        var best: PreparedIcon?
+        for url in candidates.prefix(4) {
+            guard !Task.isCancelled else { return nil }
+            if let response = try? await download(url, configuration: configuration, accept: "image/*"),
+               let candidate = try? prepare(response.data) {
+                if candidate.pixelSize >= (best?.pixelSize ?? 0) { best = candidate }
+                if candidate.pixelSize >= 128 { break }
+            }
+        }
+        return best
+    }
+
+    private static func download(_ url: URL, configuration: URLSessionConfiguration, accept: String) async throws -> (data: Data, url: URL) {
         let cached = await httpCache.record(for: url)
         var request = URLRequest(url: url)
         if let etag = cached?.etag { request.setValue(etag, forHTTPHeaderField: "If-None-Match") }
         if let modified = cached?.lastModified { request.setValue(modified, forHTTPHeaderField: "If-Modified-Since") }
         request.setValue(accept, forHTTPHeaderField: "Accept")
-        let (data, response) = try await session.data(for: request)
-        guard let response = response as? HTTPURLResponse else { throw FavoriteSiteIconError.unavailable }
-        if response.statusCode == 304, let cached { return (cached.data, cached.finalURL) }
-        guard (200..<300).contains(response.statusCode), data.count <= 512_000 else {
-            throw FavoriteSiteIconError.unavailable
+        let (data, response) = try await BoundedHTTPTransfer.fetch(request, configuration: configuration, limit: 512_000) {
+            (200..<300).contains($0) || $0 == 304
+        }
+        if response.statusCode == 304 {
+            guard let cached else { throw FavoriteSiteIconError.unavailable }
+            return (cached.data, cached.finalURL)
         }
         let finalURL = response.url ?? url
         await httpCache.store(data, for: url, finalURL: finalURL,
@@ -105,23 +120,9 @@ enum FavoriteSiteIconService {
     }
 
     static func prepare(_ data: Data) throws -> PreparedIcon {
-        // ICO files often start with a 16 px frame even when larger representations are available.
-        // Inspect dimensions without decoding every frame, then decode only the largest one.
-        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+        guard let image = bitmap(from: data) ?? rasterizedSVG(from: data) else {
             throw FavoriteSiteIconError.unavailable
         }
-        let frames = (0..<min(CGImageSourceGetCount(source), 256)).compactMap { index -> (Int, Int)? in
-            guard let props = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any],
-                  let width = props[kCGImagePropertyPixelWidth] as? Int,
-                  let height = props[kCGImagePropertyPixelHeight] as? Int else { return nil }
-            return (index, min(width, height))
-        }
-        guard let frame = frames.max(by: { $0.1 < $1.1 }),
-              let image = CGImageSourceCreateThumbnailAtIndex(source, frame.0, [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceThumbnailMaxPixelSize: 128,
-                kCGImageSourceCreateThumbnailWithTransform: true
-              ] as CFDictionary) else { throw FavoriteSiteIconError.unavailable }
         let output = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(output, UTType.png.identifier as CFString, 1, nil) else {
             throw FavoriteSiteIconError.unavailable
@@ -129,6 +130,46 @@ enum FavoriteSiteIconService {
         CGImageDestinationAddImage(destination, image, nil)
         guard CGImageDestinationFinalize(destination) else { throw FavoriteSiteIconError.unavailable }
         return PreparedIcon(data: output as Data, pixelSize: min(image.width, image.height))
+    }
+
+    private static func bitmap(from data: Data) -> CGImage? {
+        // ICO files often start with a 16 px frame even when larger representations are available.
+        // Inspect dimensions without decoding every frame, then decode only the largest one.
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            return nil
+        }
+        let frames = (0..<min(CGImageSourceGetCount(source), 256)).compactMap { index -> (Int, Int)? in
+            guard let props = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any],
+                  let width = props[kCGImagePropertyPixelWidth] as? Int,
+                  let height = props[kCGImagePropertyPixelHeight] as? Int else { return nil }
+            return (index, min(width, height))
+        }
+        guard let frame = frames.max(by: { $0.1 < $1.1 }) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, frame.0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: 128,
+            kCGImageSourceCreateThumbnailWithTransform: true
+        ] as CFDictionary)
+    }
+
+    private static func rasterizedSVG(from data: Data) -> CGImage? {
+        let header = String(decoding: data.prefix(4096), as: UTF8.self)
+        guard header.range(of: #"<svg(?:\s|>)"#, options: .regularExpression) != nil,
+              let image = NSImage(data: data) else { return nil }
+        let size = image.size
+        guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return nil }
+        let scale = min(1, 128 / max(size.width, size.height))
+        let width = max(1, Int((size.width * scale).rounded()))
+        let height = max(1, Int((size.height * scale).rounded()))
+        // An explicit bitmap keeps Retina scaling from doubling the icon size.
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+        image.draw(in: CGRect(x: 0, y: 0, width: width, height: height))
+        return context.makeImage()
     }
 }
 

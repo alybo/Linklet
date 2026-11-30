@@ -160,6 +160,38 @@ final class WindowGeometryService {
         )
     }
 
+    static func cascadedFrame(from frame: NSRect, avoiding others: [NSRect], in visibleFrame: NSRect) -> NSRect {
+        let base = clamped(frame, to: visibleFrame)
+        let step: CGFloat = 24
+        // Compare top-left corners so windows with different sizes also keep
+        // part of their title area visible.
+        func clearance(_ candidate: NSRect) -> CGFloat {
+            others.lazy.map { max(abs(candidate.minX - $0.minX), abs(candidate.maxY - $0.maxY)) }.min() ?? .infinity
+        }
+        var best = base
+        var bestClearance = clearance(base)
+        guard bestClearance < step - 1 else { return base }
+
+        let dx = visibleFrame.maxX - base.maxX >= step ? step : -step
+        let dy = base.minY - visibleFrame.minY >= step ? -step : step
+        let directions = [(dx, dy), (-dx, -dy), (dx, -dy), (-dx, dy), (dx, 0), (0, dy), (-dx, 0), (0, -dy)]
+        for (x, y) in directions {
+            var previous = base
+            for index in 1...others.count {
+                let candidate = clamped(base.offsetBy(dx: x * CGFloat(index), dy: y * CGFloat(index)), to: visibleFrame)
+                guard candidate != previous else { break }
+                let distance = clearance(candidate)
+                if distance >= step - 1 { return candidate }
+                if distance > bestClearance {
+                    best = candidate
+                    bestClearance = distance
+                }
+                previous = candidate
+            }
+        }
+        return best
+    }
+
     private var frames: [String: StoredFrame] {
         guard let data = defaults.data(forKey: Self.preferenceKey),
               let decoded = try? JSONDecoder().decode([String: StoredFrame].self, from: data)
@@ -188,22 +220,50 @@ final class WindowGeometryService {
 @MainActor
 final class WebsiteWindowGeometry {
     private weak var window: NSWindow?
+    private weak var registry: BrowserWindowRegistry?
     private let service: WindowGeometryService
     private var url: URL?
+    private(set) var siteKey: String?
+    private var ownsSiteFrame = false
     private var isApplying = false
+    private var inheritedFrame: NSRect?
 
-    init(window: NSWindow, service: WindowGeometryService) {
+    init(window: NSWindow, service: WindowGeometryService, registry: BrowserWindowRegistry? = nil) {
         self.window = window
         self.service = service
+        self.registry = registry
     }
 
     @discardableResult
     func begin(at url: URL?, fallbackScreen: NSScreen? = nil) -> Bool {
-        self.url = url.flatMap { incoming in
+        let destination = url.flatMap { incoming -> URL? in
             guard URLPolicy.canPreview(incoming) else { return nil }
             return WindowGeometryService.searchRedirectDestination(in: incoming) ?? incoming
         }
+        let previousSite = siteKey
+        setSite(destination)
+        if window?.isVisible == true, siteKey != nil, siteKey == previousSite { return false }
+        inheritedFrame = nil
         return restore(fallbackScreen: fallbackScreen)
+    }
+
+    func placeForPresentation(restored: Bool) {
+        guard let window, siteKey != nil else { return }
+        let peers = relatedWindows
+        let owner = peers.first { $0.ownsSiteFrame }
+        let preferred = restored ? window.frame : owner?.window?.frame ?? window.frame
+        guard let screen = Self.screen(containing: preferred) ?? window.screen ?? NSScreen.main else { return }
+        let visible = screen.visibleFrame
+        let base = WindowGeometryService.clamped(preferred, to: visible)
+        let occupied = peers.compactMap { peer -> NSRect? in
+            guard let window = peer.window, window.isVisible, !window.isMiniaturized,
+                  window.frame.intersects(visible) else { return nil }
+            return window.frame
+        }
+        let frame = WindowGeometryService.cascadedFrame(from: base, avoiding: occupied, in: visible)
+        // A displaced window never gains ownership just because another one closes.
+        ownsSiteFrame = owner == nil && frame == base
+        apply(frame, to: window)
     }
 
     func committed(_ destination: URL) {
@@ -211,26 +271,57 @@ final class WebsiteWindowGeometry {
         // Bing and some other engines commit a JavaScript redirect document.
         // Keep the destination geometry through that intermediate document too.
         let sizingURL = WindowGeometryService.searchRedirectDestination(in: destination) ?? destination
-        let changedHost = WindowGeometryService.siteKey(for: sizingURL) != url.flatMap(WindowGeometryService.siteKey(for:))
-        url = sizingURL
-        if changedHost { _ = restore() }
+        let previousSite = siteKey
+        setSite(sizingURL)
+        guard siteKey != previousSite, let window else { return }
+        if window.isVisible {
+            // Keep the frame the user is looking at. A redirect must not
+            // replace the destination's saved frame just by closing the window.
+            inheritedFrame = window.frame
+        } else {
+            _ = restore()
+        }
     }
 
     func save() {
-        guard !isApplying, let window, window.isVisible, let url else { return }
+        guard !isApplying, registry == nil || ownsSiteFrame,
+              let window, window.isVisible, let url, window.frame != inheritedFrame else { return }
+        inheritedFrame = nil
         service.save(window.frame, for: url)
     }
 
     private func restore(fallbackScreen: NSScreen? = nil) -> Bool {
         guard let url, var frame = service.frame(for: url), let window else { return false }
-        let screen = NSScreen.screens.first { $0.frame.contains(NSPoint(x: frame.midX, y: frame.midY)) }
+        let screen = Self.screen(containing: frame)
             ?? fallbackScreen ?? window.screen ?? NSScreen.main
         guard let screen else { return false }
         frame.size.width = max(frame.width, window.minSize.width)
         frame.size.height = max(frame.height, window.minSize.height)
-        isApplying = true
-        window.setFrame(WindowGeometryService.clamped(frame, to: screen.visibleFrame), display: false)
-        isApplying = false
+        apply(WindowGeometryService.clamped(frame, to: screen.visibleFrame), to: window)
         return true
+    }
+
+    private var relatedWindows: [WebsiteWindowGeometry] {
+        guard let siteKey, let registry else { return [] }
+        return registry.geometries(for: siteKey, excluding: self)
+    }
+
+    private func setSite(_ url: URL?) {
+        self.url = url
+        let key = url.flatMap(WindowGeometryService.siteKey(for:))
+        guard key != siteKey else { return }
+        siteKey = key
+        ownsSiteFrame = key != nil && window?.isVisible == true && !relatedWindows.contains { $0.ownsSiteFrame }
+    }
+
+    private func apply(_ frame: NSRect, to window: NSWindow) {
+        guard frame != window.frame else { return }
+        isApplying = true
+        window.setFrame(frame, display: false)
+        isApplying = false
+    }
+
+    private static func screen(containing frame: NSRect) -> NSScreen? {
+        NSScreen.screens.first { $0.frame.contains(NSPoint(x: frame.midX, y: frame.midY)) }
     }
 }

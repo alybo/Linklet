@@ -31,18 +31,20 @@ final class WebPopupWindowController: NSWindowController, NSWindowDelegate {
             session.onContinueInBrowser = parent.onContinueInBrowser
         }
         session.makePopup = parent.makePopup
-        session.onSiteLoaded = parent.onSiteLoaded
+        session.siteIconSettings = parent.siteIconSettings
         session.history = parent.history
-        webView = WKWebView(frame: .zero, configuration: configuration)
+        webView = PreviewWebView(frame: .zero, configuration: configuration)
         coordinator = WebPreview.Coordinator(session: session)
         let panel = PreviewWindow(contentRect: NSRect(origin: .zero, size: PreviewWindowAppearance.initialContentSize),
                                   styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        panel.previewSession = session
         PreviewWindowAppearance.apply(to: panel)
         panel.level = parent.webView?.window?.level ?? .normal
         panel.hidesOnDeactivate = parent.webView?.window?.hidesOnDeactivate ?? false
         super.init(window: panel)
         panel.delegate = self
-        geometry = WebsiteWindowGeometry(window: panel, service: model?.windowGeometry ?? WindowGeometryService())
+        geometry = WebsiteWindowGeometry(window: panel, service: model?.windowGeometry ?? WindowGeometryService(),
+                                         registry: session.windowRegistry)
         session.onWindowDocumentFinished = { [weak self] url in
             // A completed redirect document may instead be an engine error page.
             self?.showPreparedWindow(for: url, allowsRedirectDocument: true)
@@ -103,7 +105,7 @@ final class WebPopupWindowController: NSWindowController, NSWindowDelegate {
         let restored = geometry.begin(at: initialURL)
         if !restored { window.setFrame(defaultFrame, display: false) }
         isWaitingForFirstPage = true
-        session.windowRegistry.register(window, session: session, parentID: openerID)
+        session.windowRegistry.register(window, session: session, parentID: openerID, geometry: geometry)
         if restored, let destination = initialURL.flatMap({ WindowGeometryService.searchResultDestination(in: $0, from: openerURL) }) {
             // A familiar search result is explicit in the link. Show its saved
             // frame without a network wait, keeping the actual request untouched.
@@ -117,20 +119,24 @@ final class WebPopupWindowController: NSWindowController, NSWindowDelegate {
         if !allowsRedirectDocument, let url, WindowGeometryService.isSearchRedirect(url) { return }
         // Restore before ordering the native window: neither the default frame nor
         // an intermediate redirect host is ever painted at the wrong size.
-        if !geometry.begin(at: url) { window.setFrame(defaultFrame, display: false) }
+        let restored = geometry.begin(at: url)
+        if !restored { window.setFrame(defaultFrame, display: false) }
+        geometry.placeForPresentation(restored: restored)
         isWaitingForFirstPage = false
         window.contentView?.layoutSubtreeIfNeeded()
+        (window as? PreviewWindow)?.prepareWebContentForFocus()
         window.makeKeyAndOrderFront(nil)
-        window.makeFirstResponder(webView)
     }
 
     func windowDidMove(_ notification: Notification) { geometry.save() }
     func windowDidResize(_ notification: Notification) { geometry.save() }
 
     func windowWillClose(_ notification: Notification) {
+        guard let panel = notification.object as? PreviewWindow else { return }
         isWaitingForFirstPage = false
         geometry.save()
-        coordinator.stopCursorHandling()
+        session.windowRegistry.unregister(session.windowID)
         session.endSession()
+        panel.discardAfterClosing(controller: self)
     }
 }

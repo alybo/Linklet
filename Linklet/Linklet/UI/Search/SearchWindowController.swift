@@ -7,6 +7,7 @@ private final class SearchPanel: NSPanel {
     let design: SearchPanelDesign
     var onCancel: (() -> Void)?
     var handlesKeyEvent: ((NSEvent) -> Bool)?
+    weak var favoritesView: NSView?
     init(contentRect: NSRect, showsFavorites: Bool, design: SearchPanelDesign) {
         self.showsFavorites = showsFavorites
         self.design = design
@@ -23,6 +24,31 @@ private final class SearchPanel: NSPanel {
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         handlesKeyEvent?(event) == true || super.performKeyEquivalent(with: event)
     }
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .scrollWheel, scrollFavoritesWithVerticalWheel(event) { return }
+        super.sendEvent(event)
+    }
+
+    private func scrollFavoritesWithVerticalWheel(_ event: NSEvent) -> Bool {
+        // Let AppKit handle horizontal gestures, including their momentum.
+        guard event.scrollingDeltaX == 0, event.scrollingDeltaY != 0,
+              let favoritesView, let container = favoritesView.superview else { return false }
+        let location = event.window == nil ? convertPoint(fromScreen: event.locationInWindow) : event.locationInWindow
+        let point = container.convert(location, from: nil)
+        guard let hit = favoritesView.hitTest(point),
+              let scrollView = (hit as? NSScrollView) ?? hit.enclosingScrollView,
+              scrollView.isDescendant(of: favoritesView) else { return false }
+        let clip = scrollView.contentView
+        let step = event.hasPreciseScrollingDeltas ? 1 : scrollView.horizontalLineScroll
+        var bounds = clip.bounds
+        bounds.origin.x -= event.scrollingDeltaY * step
+        let origin = clip.constrainBoundsRect(bounds).origin
+        guard origin.x != clip.bounds.minX else { return false }
+        clip.scroll(to: origin)
+        scrollView.reflectScrolledClipView(clip)
+        return true
+    }
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 }
@@ -61,6 +87,7 @@ private final class RoundedGlassShadowView: NSView {
 final class SearchWindowController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate {
     private let settings: SearchSettings
     private let reduceMotion: () -> Bool
+    private let fullscreenPolicy: PanelFullscreenPolicy?
     private let openURL: (URL) -> Void
     let input = NSTextField()
     let selection = SearchEngineSelection()
@@ -75,9 +102,13 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSText
     private var notchResizeTimer: Timer?
     private var notchResize: (width: CGFloat, destination: CGRect, lastTick: TimeInterval)?
     private var isDismissing = false
+    private weak var previousPreviewWindow: PreviewWindow?
+    private var enabledObservation: AnyCancellable?
     private var designObservation: AnyCancellable?
     private var engineIconObservation: AnyCancellable?
     private var screensObservation: AnyCancellable?
+    private var fullscreenObservation: AnyCancellable?
+    private var deferredNotch: SearchNotchPlacement?
     private var hoverTimer: Timer?
     private var hoverPlacements: [SearchNotchPlacement] = []
     private var hoverEntry: (placement: SearchNotchPlacement, time: TimeInterval)?
@@ -89,13 +120,26 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSText
 
     init(settings: SearchSettings,
          reduceMotion: @escaping () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion },
+         fullscreenPolicy: PanelFullscreenPolicy? = nil,
          openURL: @escaping (URL) -> Void) {
         self.settings = settings
         self.reduceMotion = reduceMotion
+        self.fullscreenPolicy = fullscreenPolicy
         self.openURL = openURL
         let panel = Self.makePanel(settings: settings)
         super.init(window: panel)
         configure(panel: panel)
+        enabledObservation = settings.$isEnabled.dropFirst().sink { [weak self] enabled in
+            guard let self else { return }
+            if !enabled { self.dismiss(animated: false) }
+            self.configureNotchHover(enabled: enabled && self.designObservation != nil && self.settings.panelDesign == .notch)
+        }
+        fullscreenObservation = fullscreenPolicy?.changes.sink { [weak self] change in
+            guard let self else { return }
+            if change == .environment { self.deferredNotch = nil }
+            self.refreshFullScreenAvailability()
+            self.updateNotchHoverTimer()
+        }
     }
 
     private static func makePanel(settings: SearchSettings) -> SearchPanel {
@@ -219,6 +263,7 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSText
             ))
             favorites.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(favorites)
+            panel.favoritesView = favorites
             if isNotch { notchFavorites = favorites }
             let inset = isNotch ? SearchNotchLayout.contentInset : 20
             NSLayoutConstraint.activate([
@@ -305,24 +350,36 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSText
         designObservation = settings.$panelDesign.removeDuplicates().sink { [weak self] design in
             guard let self else { return }
             if self.panel.design != design { self.dismiss(animated: false) }
-            self.configureNotchHover(enabled: design == .notch)
+            self.configureNotchHover(enabled: self.settings.isEnabled && design == .notch)
         }
         screensObservation = NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
             .receive(on: RunLoop.main).sink { [weak self] _ in
-                guard let self, self.settings.panelDesign == .notch else { return }
+                guard let self, self.settings.isEnabled, self.settings.panelDesign == .notch else { return }
                 if self.panel.design == .notch { self.dismiss(animated: false) }
                 self.configureNotchHover(enabled: true)
             }
     }
 
     private func configureNotchHover(enabled: Bool) {
-        hoverTimer?.invalidate()
-        hoverTimer = nil
         hoverPlacements = enabled ? NSScreen.screens.map(SearchNotchPlacement.init(screen:)).filter { $0.hardwareNotch != nil } : []
         hoverEntry = nil
         hoverExitTime = nil
         waitsForHoverExit = false
-        guard !hoverPlacements.isEmpty else { return }
+        if !enabled { deferredNotch = nil }
+        updateNotchHoverTimer()
+    }
+
+    private var hasVisibleNotch: Bool { panel.design == .notch && window?.isVisible == true }
+
+    private func updateNotchHoverTimer() {
+        // Keep checking same-Space games while a manually opened notch panel
+        // is visible, including on a display without a hardware notch.
+        guard !hoverPlacements.isEmpty || (hasVisibleNotch && fullscreenPolicy?.isEnabled == true) else {
+            hoverTimer?.invalidate()
+            hoverTimer = nil
+            return
+        }
+        guard hoverTimer == nil else { return }
         let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] tick in
             MainActor.assumeIsolated {
                 guard let self, self.hoverTimer === tick else { return }
@@ -336,9 +393,18 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSText
     }
 
     func pollNotchHover(at point: CGPoint, now: TimeInterval, placements: [SearchNotchPlacement]) {
-        guard settings.panelDesign == .notch else { return }
+        guard settings.isEnabled, settings.panelDesign == .notch else { return }
         let hovered = placements.first { $0.containsHoverPoint(point) }
         if hovered == nil { waitsForHoverExit = false }
+
+        if let fullscreenPolicy, hasVisibleNotch || hovered != nil {
+            let availability = fullscreenPolicy.availability()
+            if dismissBlockedNotch(availability) { return }
+            if !isVisible, let hovered, !availability.allowsOpening(on: screen(for: hovered)) {
+                hoverEntry = nil
+                return
+            }
+        }
 
         if isVisible {
             hoverEntry = nil
@@ -369,7 +435,7 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSText
     }
 
     func toggle() {
-        if isVisible { close() } else { present() }
+        if isVisible || deferredNotch != nil { close() } else { present() }
     }
 
     func present() {
@@ -379,6 +445,16 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSText
     }
 
     private func present(notch: SearchNotchPlacement?, byHover: Bool, floatingFrame: NSRect? = nil) {
+        guard settings.isEnabled else { return }
+        if settings.panelDesign == .notch, let notch, let fullscreenPolicy {
+            let availability = fullscreenPolicy.availability()
+            guard availability.allowsOpening(on: screen(for: notch)) else {
+                _ = dismissBlockedNotch(availability)
+                if !byHover, case .checking = availability { deferredNotch = notch }
+                return
+            }
+        }
+        deferredNotch = nil
         replacePanelIfNeeded()
         guard let window, panel.design != .notch || notch != nil else { return }
         animationTimer?.invalidate()
@@ -407,9 +483,35 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSText
         }
         // A nonactivating panel borrows keyboard focus and returns it to the
         // previous app when dismissed, including in full-screen Spaces.
+        if !window.isKeyWindow { previousPreviewWindow = NSApp.keyWindow as? PreviewWindow }
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(input)
         if animatesNotch { animateNotch(to: .open) }
+        updateNotchHoverTimer()
+    }
+
+    private func screen(for notch: SearchNotchPlacement?) -> NSScreen? {
+        notch.flatMap { placement in NSScreen.screens.first { $0.frame == placement.screenFrame } } ?? window?.screen
+    }
+
+    private func dismissBlockedNotch(_ availability: PanelFullscreenPolicy.Availability) -> Bool {
+        guard hasVisibleNotch, availability.blocks(screen(for: notchReveal.placement)) else { return false }
+        previousPreviewWindow = nil
+        dismiss(animated: false)
+        return true
+    }
+
+    func refreshFullScreenAvailability() {
+        guard let fullscreenPolicy, hasVisibleNotch || deferredNotch != nil else { return }
+        let availability = fullscreenPolicy.availability()
+        _ = dismissBlockedNotch(availability)
+        if case .checking = availability { return }
+        if let notch = deferredNotch {
+            deferredNotch = nil
+            if settings.panelDesign == .notch, availability.allowsOpening(on: screen(for: notch)) {
+                present(notch: notch, byHover: false)
+            }
+        }
     }
 
     private func updatePlaceholder() {
@@ -426,7 +528,17 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSText
         input.setAccessibilityLabel(prompt)
     }
 
-    override func close() { dismiss(animated: true) }
+    override func close() {
+        deferredNotch = nil
+        dismiss(animated: true)
+    }
+
+    func dismissForWebPreview() {
+        deferredNotch = nil
+        previousPreviewWindow = nil
+        waitsForHoverExit = true
+        dismiss(animated: false)
+    }
 
     private func dismiss(animated: Bool) {
         guard window?.isVisible == true, !isDismissing || !animated else { return }
@@ -445,10 +557,13 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSText
     private func finishDismissal() {
         animationTimer?.invalidate()
         animationTimer = nil
-        window?.orderOut(nil)
+        let preview = previousPreviewWindow
+        previousPreviewWindow = nil
+        PreviewWindow.dismissPanel(window, returningFocusTo: preview)
         updateNotchMotion(.closed)
         reset()
         isDismissing = false
+        updateNotchHoverTimer()
     }
 
     private func animateNotch(to destination: SearchNotchMotion) {
@@ -580,7 +695,7 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSText
     }
 
     func openFavorite(_ site: FavoriteSite) {
-        close()
+        dismissForWebPreview()
         openURL(site.url)
     }
 
@@ -593,7 +708,7 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSText
 
     @objc func submit() {
         guard let url = SearchInput.destination(for: input.stringValue, engine: selection.engine) else { return }
-        close()
+        dismissForWebPreview()
         openURL(url)
     }
 
@@ -648,7 +763,8 @@ final class SearchWindowController: NSWindowController, NSWindowDelegate, NSText
     }
 
     func windowDidResignKey(_ notification: Notification) {
-        guard !selection.isPresented, let panel = notification.object as? SearchPanel else { return }
+        guard !isDismissing, !selection.isPresented, let panel = notification.object as? SearchPanel,
+              self.window === panel else { return }
         if panel.design == .floating {
             close()
         } else {

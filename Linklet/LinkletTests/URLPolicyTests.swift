@@ -23,10 +23,55 @@ final class URLPolicyTests: XCTestCase {
             "https://example.com"
         )
     }
+
+    func testHistoryKeepsOrdinaryParametersAndAnchors() throws {
+        let original = try XCTUnwrap(URL(string: "https://reader:fixture@example.com/article?keep=a%2Fb&ACCESS%5FToken=fixture#note"))
+        XCTAssertEqual(URLPolicy.historyURL(original)?.absoluteString, "https://example.com/article?keep=a%2Fb#note")
+        let callback = try XCTUnwrap(URL(string: "https://example.com/callback?code=fixture&state=fixture#/done?refresh_token=fixture"))
+        XCTAssertEqual(URLPolicy.historyURL(callback)?.absoluteString, "https://example.com/callback")
+        let normal = try XCTUnwrap(URL(string: "https://example.com/article?value=a%2Fb#note"))
+        XCTAssertEqual(URLPolicy.historyURL(normal), normal)
+    }
+
+    @MainActor
+    func testExternalAppRequestRequiresUserGestureAndMainFrameLink() {
+        let mail = URL(string: "mailto:fixture@example.invalid")!
+        let allows = WebPreview.Coordinator.allowsExternalAppRequest
+        XCTAssertTrue(allows(mail, .linkActivated, true, true, true))
+        XCTAssertTrue(allows(mail, .linkActivated, true, nil, true))
+        XCTAssertFalse(allows(mail, .linkActivated, true, true, false))
+        XCTAssertFalse(allows(mail, .other, true, true, true))
+        XCTAssertFalse(allows(mail, .linkActivated, false, true, true))
+        XCTAssertFalse(allows(mail, .linkActivated, true, false, true))
+        XCTAssertFalse(allows(URL(string: "linklet-welcome://settings")!, .linkActivated, true, nil, true))
+        XCTAssertFalse(allows(URL(fileURLWithPath: "/tmp/example.html"), .linkActivated, true, true, true))
+    }
 }
 
 @MainActor
 final class AppModelPreferencesTests: XCTestCase {
+    func testWindowCascadeReusesFreePositionsAndFitsWithinEachDisplay() {
+        let display = NSRect(x: -1440, y: -120, width: 1440, height: 900)
+        let base = NSRect(x: -1100, y: 160, width: 720, height: 500)
+        let second = base.offsetBy(dx: 24, dy: -24)
+        let third = base.offsetBy(dx: 48, dy: -48)
+
+        XCTAssertEqual(WindowGeometryService.cascadedFrame(from: base, avoiding: [], in: display), base)
+        XCTAssertEqual(WindowGeometryService.cascadedFrame(from: base, avoiding: [base], in: display), second)
+        XCTAssertEqual(WindowGeometryService.cascadedFrame(from: base, avoiding: [base, second], in: display), third)
+        XCTAssertEqual(WindowGeometryService.cascadedFrame(from: base, avoiding: [base, third], in: display), second)
+
+        let bottomRight = NSRect(x: display.maxX - base.width, y: display.minY, width: base.width, height: base.height)
+        let reversed = WindowGeometryService.cascadedFrame(from: bottomRight, avoiding: [bottomRight], in: display)
+        XCTAssertEqual(reversed, bottomRight.offsetBy(dx: -24, dy: 24))
+        XCTAssertTrue(display.contains(reversed))
+
+        let fullHeight = NSRect(x: display.minX, y: display.minY, width: 900, height: display.height)
+        XCTAssertEqual(WindowGeometryService.cascadedFrame(from: fullHeight, avoiding: [fullHeight], in: display),
+                       fullHeight.offsetBy(dx: 24, dy: 0))
+        XCTAssertEqual(WindowGeometryService.cascadedFrame(from: display, avoiding: [display], in: display), display)
+    }
+
     func testWindowGeometryPersistsPerSiteAndStaysWithinVisibleFrame() throws {
         let suiteName = "app.peekroute.tests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
@@ -200,7 +245,7 @@ final class AppModelPreferencesTests: XCTestCase {
 final class PreviewHistoryTests: XCTestCase {
     func testBackForwardBranchingAndNewExternalLinkHistory() async throws {
         let session = PreviewSession()
-        let originalURL = URL(string: "https://example.com/shared-link")!
+        let originalURL = URL(string: "https://example.com/shared-link?section=2&access_token=fixture#note")!
         var expectedOriginalURL = originalURL
         session.load(originalURL)
         session.stopLoading() // Preserve the incoming link while navigating offline fixtures.
@@ -420,6 +465,46 @@ final class AdBlockTests: XCTestCase {
         XCTAssertThrowsError(try AdBlockService.validateFilter("! Title: AdGuard\n! Version: 1\n"))
     }
 
+    func testCacheCleanupKeepsTheInstalledListSourceAndOtherIdentifiers() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let suite = "LinkletAdBlockCleanup." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: directory) }
+        defaults.set(true, forKey: AdBlockService.enabledKey)
+        defaults.set(Date(), forKey: "adGuardLastUpdateAttempt")
+        let json = #"[{"trigger":{"url-filter":".*"},"action":{"type":"css-display-none","selector":".test-ad"}}]"#
+        let source = directory.appendingPathComponent("rules-v1.json")
+        try Data(json.utf8).write(to: source)
+        let store = try XCTUnwrap(WKContentRuleListStore(url: directory))
+        let first = "linklet-adguard-v1-" + String(repeating: "a", count: 64)
+        let second = "linklet-adguard-v1-" + String(repeating: "b", count: 64)
+        for identifier in [first, second, "unrelated-rule-list"] {
+            _ = try await store.compileContentRuleList(forIdentifier: identifier, encodedContentRuleList: json)
+        }
+        let blocker = AdBlockService(defaults: defaults, cacheDirectory: directory, automaticUpdates: true,
+                                     fetchFilters: { throw URLError(.notConnectedToInternet) })
+        await blocker.prepareIfEnabled()
+        await blocker.waitForCacheCleanup()
+        let remaining = await store.availableIdentifiers() ?? []
+        XCTAssertEqual(remaining.count, 2)
+        XCTAssertTrue(remaining.contains("unrelated-rule-list"))
+        XCTAssertFalse(remaining.contains(first))
+        XCTAssertFalse(remaining.contains(second))
+        let active = try XCTUnwrap(remaining.first { $0.hasPrefix("linklet-adguard-v1-") })
+        let compiled = try await store.contentRuleList(forIdentifier: active)
+        XCTAssertNotNil(compiled)
+        XCTAssertEqual(try Data(contentsOf: source), Data(json.utf8))
+
+        blocker.setSiteEnabled(false, host: "example.org")
+        await blocker.waitForPolicyUpdate()
+        await blocker.waitForCacheCleanup()
+        let afterPolicyChange = await store.availableIdentifiers() ?? []
+        XCTAssertEqual(afterPolicyChange.count, 2)
+        XCTAssertFalse(afterPolicyChange.contains(active))
+        XCTAssertTrue(afterPolicyChange.contains("unrelated-rule-list"))
+    }
+
     func testBundledFiltersCompileAndFailedUpdatePreservesWorkingCache() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let suite = "LinkletAdBlockTests." + UUID().uuidString
@@ -446,6 +531,26 @@ final class AdBlockTests: XCTestCase {
         blocker.setEnabled(false)
         XCTAssertFalse(defaults.bool(forKey: AdBlockService.enabledKey))
         XCTAssertFalse(blocker.isEnabled)
+    }
+
+    func testStartupWhileDisabledRemovesUnusedCompiledRulesAndKeepsSource() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let suite = "LinkletAdBlockDisabledCleanup." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: directory) }
+        let json = #"[{"trigger":{"url-filter":".*"},"action":{"type":"block"}}]"#
+        let source = directory.appendingPathComponent("rules-v1.json")
+        try Data(json.utf8).write(to: source)
+        let store = try XCTUnwrap(WKContentRuleListStore(url: directory))
+        let obsolete = "linklet-adguard-v1-" + String(repeating: "a", count: 64)
+        _ = try await store.compileContentRuleList(forIdentifier: obsolete, encodedContentRuleList: json)
+        let blocker = AdBlockService(defaults: defaults, cacheDirectory: directory, automaticUpdates: true)
+        await blocker.waitForCacheCleanup()
+        let remaining = await store.availableIdentifiers()
+        XCTAssertEqual(remaining, [])
+        XCTAssertEqual(try Data(contentsOf: source), Data(json.utf8))
+        XCTAssertNil(defaults.object(forKey: "adGuardLastUpdateAttempt"))
     }
 }
 
@@ -600,16 +705,16 @@ final class SettingsLanguageTests: XCTestCase {
             return (0..<control.segmentCount).map { control.label(forSegment: $0) ?? "" }
         }
         for _ in 0..<30 {
-            if labels() == ["Скрывать", "Оставлять открытым", "Поверх других окон"] { break }
+            if labels() == ["Закрывать окна", "Оставлять открытым", "Поверх других окон"] { break }
             try await Task.sleep(for: .milliseconds(100))
         }
-        XCTAssertEqual(labels(), ["Скрывать", "Оставлять открытым", "Поверх других окон"])
+        XCTAssertEqual(labels(), ["Закрывать окна", "Оставлять открытым", "Поверх других окон"])
         AppLanguage.shared.set("en")
         for _ in 0..<30 {
-            if labels() == ["Hide", "Keep open", "Keep on top"] { break }
+            if labels() == ["Close previews", "Keep open", "Keep on top"] { break }
             try await Task.sleep(for: .milliseconds(100))
         }
-        XCTAssertEqual(labels(), ["Hide", "Keep open", "Keep on top"])
+        XCTAssertEqual(labels(), ["Close previews", "Keep open", "Keep on top"])
         XCTAssertEqual(model.previewWindowBehavior, .stayOnTop)
     }
 }

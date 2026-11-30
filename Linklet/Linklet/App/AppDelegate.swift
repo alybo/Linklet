@@ -13,7 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.showWelcomeIfNeeded()
         // Installed-browser discovery touches application bundles and can wait
         // until the first window is visible. Settings shares this discovery task.
-        Task { await model.refreshTargetsForSettings() }
+        Task { await model.refreshTargets() }
         model.appUpdates.start()
         model.startSiteDataMaintenance()
         model.updateDockVisibilitySoon()
@@ -33,6 +33,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.downloads.cancelAll()
         model.previewDidEnd()
         model.linkLibrary.flushHistory()
+        model.siteData.flushVisits()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

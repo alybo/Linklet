@@ -22,17 +22,28 @@ enum WelcomeTone {
 
 private struct WelcomeCardSurface: ViewModifier {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    var isSelected: Bool
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: 15)
+        let surface = scheme == .dark ? Color.white.opacity(0.055) : .white
         content
-            .background(scheme == .dark ? Color.white.opacity(0.055) : .white, in: shape)
-            .overlay { shape.strokeBorder(Color.primary.opacity(0.08)) }
+            .background {
+                shape.fill(surface)
+                if isSelected { shape.fill(Color.accentColor.opacity(0.10)) }
+            }
+            .overlay {
+                shape.strokeBorder(isSelected ? Color.accentColor : Color.primary.opacity(contrast == .increased ? 0.44 : 0.08),
+                                   lineWidth: contrast == .increased || isSelected ? 2 : 1)
+            }
     }
 }
 
 extension View {
-    func welcomeCard() -> some View { modifier(WelcomeCardSurface()) }
+    func welcomeCard(isSelected: Bool = false) -> some View {
+        modifier(WelcomeCardSurface(isSelected: isSelected))
+    }
 }
 
 struct WelcomeArtwork<Content: View>: View {

@@ -146,21 +146,20 @@ struct PreviewPageView: View {
                 }.background(Color(nsColor: .textBackgroundColor))
                     .allowsHitTesting(session.pageFailure == nil)
                     .accessibilityHidden(session.pageFailure != nil)
-            } else {
-                Color(nsColor: .windowBackgroundColor)
-            }
-
-            if session.isPreparingNewPage {
-                Rectangle()
-                    .fill(Color(nsColor: .windowBackgroundColor))
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-                    .transition(.opacity)
             }
             if let failure = session.pageFailure {
                 PreviewPageFailureView(session: session, failure: failure)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(Color(nsColor: .textBackgroundColor))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .overlay {
+            if session.isPreparingNewPage {
+                Color(nsColor: .windowBackgroundColor)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: PreviewLayout.contentCornerRadius, style: .continuous))
@@ -169,7 +168,6 @@ struct PreviewPageView: View {
                 .strokeBorder(Color(nsColor: .separatorColor).opacity(0.72), lineWidth: 1)
                 .allowsHitTesting(false)
         }
-        .animation(.easeOut(duration: 0.13), value: session.isPreparingNewPage)
     }
 
     private var siteTitle: String {
@@ -472,7 +470,10 @@ private struct PreviewBrowserMenuLayer: View {
                 firstShortcutNumber: model.showsOpenInButton ? 2 : 1,
                 menu: menu,
                 onOpen: openBrowser,
-                onFind: { menu.dismiss(); model.refreshTargets() },
+                onFind: {
+                    menu.dismiss()
+                    Task { await model.refreshTargets(force: true) }
+                },
                 onChoose: { menu.dismiss(); model.showSettings(page: .search) }
             )
             .modifier(BrowserDrawerSlide(progress: menu.isPresented ? 1 : 0))
@@ -862,7 +863,9 @@ struct PreviewOpenInToolbarView: View {
                 .clipShape(RoundedRectangle(cornerRadius: PreviewLayout.toolbarCornerRadius, style: .continuous))
                 .onHover { isHovered = $0 }
             } else {
-                Button(action: model.refreshTargets) {
+                Button {
+                    Task { await model.refreshTargets(force: true) }
+                } label: {
                     Label(model.targets.isEmpty ? L("Find browsers") : L("Choose browsers"), systemImage: "safari")
                         .font(.system(size: 11.5, weight: .medium))
                         .padding(.horizontal, 10)

@@ -4,7 +4,8 @@ This is an independent integration, not the AdGuard application.
 SafariConverterLib (ContentBlockerConverter)
 Copyright AdGuard Software Ltd. and contributors
 https://github.com/AdguardTeam/SafariConverterLib
-Revision: 10543ff46807c5b4cea9a4a9c7794924f7400e44
+Version: 4.3.2
+Revision: 175c4b8136d07567b1ea2ca007b1002981db807c
 License: GNU GPL v3; see SafariConverterLib-LICENSE.txt.
 
 Bundled AdGuard Base filter (includes EasyList) and Russian filter

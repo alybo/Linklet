@@ -25,6 +25,7 @@ final class SiteDataService: ObservableObject {
     private var scheduledMaintenance: Task<Void, Never>?
     private var activePreviewCount = 0
     private var visits: [String: Date]
+    private var visitSave: Task<Void, Never>?
     private var visitIndex: [String: Date]?
     private var firstSeen: [String: Date]
 
@@ -89,10 +90,21 @@ final class SiteDataService: ObservableObject {
     }
 
     func recordVisit(_ url: URL, now: Date = Date()) {
-        guard isEnabled, let host = url.host?.lowercased(), !host.isEmpty else { return }
+        guard isEnabled, let host = url.host?.lowercased(), !host.isEmpty, visits[host] != now else { return }
         visits[host] = now
         visitIndex = nil
-        defaults.set(visits, forKey: Self.visitsKey)
+        guard visitSave == nil else { return }
+        visitSave = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+            self?.flushVisits()
+        }
+    }
+
+    func flushVisits() {
+        guard let visitSave else { return }
+        visitSave.cancel()
+        self.visitSave = nil
+        writeVisits()
     }
 
     static func host(_ host: String, belongsTo domain: String) -> Bool {
@@ -143,6 +155,7 @@ final class SiteDataService: ObservableObject {
     /// Called after a preview has detached from its website data store.
     func previewSessionDidEnd() {
         activePreviewCount = max(0, activePreviewCount - 1)
+        if activePreviewCount == 0 { flushVisits() }
         scheduleMaintenanceIfIdle(includePrivateStoreCleanup: true)
     }
 
@@ -165,7 +178,8 @@ final class SiteDataService: ObservableObject {
                         ?? self.firstSeen[record.displayName] ?? now
                     return Self.isExpired(lastActivity: activity, days: self.inactiveDays, now: now)
                 }
-                if !expired.isEmpty { await self.removeRecords(expired) }
+                guard !expired.isEmpty else { return }
+                await self.removeRecords(expired)
                 guard self.activePreviewCount == 0 else { return }
                 await self.fetchRecords(now: now)
             }
@@ -228,13 +242,15 @@ final class SiteDataService: ObservableObject {
             names.indices.sorted { names[$0].localizedStandardCompare(names[$1]) == .orderedAscending }
         }.value
         records = order.map { fetched[$0] }
-        for record in records where firstSeen[record.displayName] == nil {
+        var currentFirstSeen: [String: Date] = [:]
+        for record in records {
             // Third-party data ages from first discovery; background requests never refresh it.
-            firstSeen[record.displayName] = now
+            currentFirstSeen[record.displayName] = firstSeen[record.displayName] ?? now
         }
-        let domains = Set(records.map(\.displayName))
-        firstSeen = firstSeen.filter { domains.contains($0.key) }
-        defaults.set(firstSeen, forKey: Self.firstSeenKey)
+        if firstSeen != currentFirstSeen {
+            firstSeen = currentFirstSeen
+            defaults.set(firstSeen, forKey: Self.firstSeenKey)
+        }
     }
 
     private func removeRecords(_ records: [WKWebsiteDataRecord]) async {
@@ -258,12 +274,19 @@ final class SiteDataService: ObservableObject {
     }
 
     private func saveDates() {
-        defaults.set(visits, forKey: Self.visitsKey)
+        visitSave?.cancel()
+        visitSave = nil
+        writeVisits()
         defaults.set(firstSeen, forKey: Self.firstSeenKey)
+    }
+
+    private func writeVisits() {
+        defaults.set(visits, forKey: Self.visitsKey)
     }
 
     deinit {
         maintenanceTimer?.invalidate()
         scheduledMaintenance?.cancel()
+        visitSave?.cancel()
     }
 }

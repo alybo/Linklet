@@ -4,20 +4,18 @@ import UniformTypeIdentifiers
 import WebKit
 
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case general, windows, search, sites, about
+    case general, windows, sidebar, search, browsers, sites, about
     var id: String { rawValue }
     static func restoring(_ value: String?) -> Self {
-        switch value {
-        case "sidebar": return .windows
-        case "browsers": return .search
-        default: return value.flatMap(Self.init(rawValue:)) ?? .general
-        }
+        value.flatMap(Self.init(rawValue:)) ?? .general
     }
     var title: String {
         switch self {
         case .general: return L("General")
-        case .windows: return L("Windows & Sidebar")
-        case .search: return L("Search & Browsers")
+        case .windows: return L("Windows")
+        case .sidebar: return L("Sidebar")
+        case .search: return L("Quick Search")
+        case .browsers: return L("Browsers")
         case .sites: return L("Privacy")
         case .about: return L("About Linklet")
         }
@@ -26,7 +24,9 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         switch self {
         case .general: return "gearshape"
         case .windows: return "macwindow.on.rectangle"
+        case .sidebar: return "sidebar.left"
         case .search: return "magnifyingglass"
+        case .browsers: return "globe"
         case .sites: return "hand.raised.fill"
         case .about: return "info.circle"
         }
@@ -65,6 +65,7 @@ struct SettingsNavigationMetrics {
 struct SettingsSidebarView: View {
     @ObservedObject private var language = AppLanguage.shared
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
     @Environment(\.sidebarRowSize) private var rowSize
     @State private var hoveredPage: SettingsPage?
     @FocusState private var focusedPage: SettingsPage?
@@ -98,10 +99,22 @@ struct SettingsSidebarView: View {
                 Text(page.title)
                     .font(.system(size: metrics.labelSize, weight: isSelected ? .semibold : .regular))
                     .foregroundStyle(isSelected ? .white : labelColor)
+                if isSelected && differentiateWithoutColor {
+                    Spacer(minLength: 0)
+                    Image(systemName: "checkmark").font(.caption.weight(.semibold))
+                        .foregroundStyle(.white).accessibilityHidden(true)
+                }
             }
             .padding(.horizontal, 10)
             .frame(maxWidth: .infinity, minHeight: metrics.rowHeight, alignment: .leading)
             .background(selectionColor(for: page), in: RoundedRectangle(cornerRadius: 9))
+            .overlay {
+                if focusedPage == page {
+                    RoundedRectangle(cornerRadius: 9)
+                        .strokeBorder(isSelected ? Color.white : Color.accentColor, lineWidth: 2)
+                        .allowsHitTesting(false)
+                }
+            }
             .contentShape(RoundedRectangle(cornerRadius: 9))
         }
         .buttonStyle(.plain)
@@ -139,6 +152,7 @@ struct SettingsSidebarView: View {
 struct SettingsDetailView: View {
     @ObservedObject private var language = AppLanguage.shared
     @Environment(\.colorScheme) private var colorScheme
+    @State private var isChoosingMode = false
     @ObservedObject var model: AppModel
 
     var body: some View {
@@ -164,7 +178,17 @@ struct SettingsDetailView: View {
                 switch model.settingsPage {
                 case .general: general
                 case .windows: windows
-                case .search: SearchSettingsView(settings: model.searchSettings, showSearch: model.openQuickSearch, browserModel: model)
+                case .sidebar:
+                    SettingsContent {
+                        SidebarSettingsSections(library: model.linkLibrary, show: model.showSidebar)
+                        FullscreenSettingsLink(action: showFullscreenSettings)
+                    }
+                case .search:
+                    SearchSettingsView(settings: model.searchSettings, showSearch: model.openQuickSearch,
+                                       showFullscreenSettings: showFullscreenSettings)
+                case .browsers:
+                    SettingsContent { BrowserSettingsSections(model: model) }
+                        .task { await model.refreshTargets() }
                 case .sites: SiteDataSettingsView(model: model, data: model.siteData)
                 case .about: AboutSettingsView(model: model, updates: model.appUpdates)
                 }
@@ -195,15 +219,23 @@ struct SettingsDetailView: View {
                 }
             }
             SettingsGroup(L("Getting Started")) {
+                SettingsNavigationLink(L("Choose Linklet mode…"),
+                                       detail: model.currentWelcomeMode?.title ?? L("Custom settings")) {
+                    isChoosingMode = true
+                }.accessibilityIdentifier("settings-choose-mode")
                 SettingsNavigationLink(L("How to Use Linklet"),
                                        detail: L("Opening links, search, and the sidebar."), action: model.showWelcome)
             }
+        }
+        .sheet(isPresented: $isChoosingMode) {
+            WelcomeView(model: model, initialStep: .setup, closeModePicker: { isChoosingMode = false })
+                .frame(width: 660, height: 505)
         }
     }
 
     private var windows: some View {
         SettingsContent {
-            SettingsGroup(L("Windows")) {
+            SettingsGroup(L("Preview Windows")) {
                 SettingsLabel(L("Window mode"), detail: L(model.opensLinksInNewWindows
                     ? "Each new link opens in a separate window."
                     : "New links replace the page in a single window.")) {
@@ -216,8 +248,8 @@ struct SettingsDetailView: View {
                     .fixedSize()
                 }
                 VStack(alignment: .leading, spacing: 9) {
-                    SettingsText(L("Window behavior"), detail: L("When switching between apps."))
-                    Picker(L("Window behavior"), selection: Binding(
+                    SettingsText(L("When switching to another app"), detail: model.previewWindowBehavior.detail)
+                    Picker(L("When switching to another app"), selection: Binding(
                         get: { model.previewWindowBehavior }, set: model.setPreviewWindowBehavior)) {
                         ForEach(PreviewWindowBehavior.allCases) { Text($0.title).tag($0) }
                     }
@@ -225,8 +257,101 @@ struct SettingsDetailView: View {
                     .accessibilityIdentifier("settings-window-behavior")
                 }
             }
-            SidebarSettingsSections(library: model.linkLibrary, show: model.showSidebar)
+            FullscreenSettingsSection(library: model.linkLibrary)
         }
+    }
+
+    private func showFullscreenSettings() { model.settingsPage = .windows }
+}
+
+private struct FullscreenSettingsSection: View {
+    @ObservedObject var library: LinkLibrary
+
+    var body: some View {
+        SettingsGroup(L("Full Screen")) {
+            SettingsToggle(L("Hide panels in full screen"),
+                detail: L("Hides the sidebar, the download indicator, and Quick Search from the notch over full-screen apps."),
+                isOn: Binding(get: { library.hidesInFullScreen }, set: library.setHidesInFullScreen))
+                .accessibilityIdentifier("settings-fullscreen-panels")
+        }
+    }
+}
+
+struct SidebarSettingsSections: View {
+    @ObservedObject private var language = AppLanguage.shared
+    @ObservedObject var library: LinkLibrary
+    let show: () -> Void
+
+    var body: some View {
+        SettingsGroup {
+            SettingsToggle(L("Enable sidebar"), detail: L("Windows, bookmarks, history, and downloads at the left edge of the screen."),
+                           isOn: Binding(get: { library.isEnabled }, set: library.setEnabled))
+                .accessibilityIdentifier("settings-sidebar-enabled")
+        }
+        Group {
+            if SidebarAppearance.supportsGlass {
+                SettingsGroup(L("Display")) {
+                    SettingsLabel(L("Appearance"), detail: L("Reduce Transparency uses the black appearance.")) {
+                        Picker(L("Appearance"), selection: Binding(get: { library.sidebarAppearance }, set: { appearance in
+                            DispatchQueue.main.async { library.setSidebarAppearance(appearance) }
+                        })) {
+                            ForEach(SidebarAppearance.allCases) { Text($0.title).tag($0) }
+                        }
+                        .pickerStyle(.segmented).labelsHidden().id(language.code).fixedSize()
+                        .accessibilityIdentifier("sidebar-appearance-picker")
+                    }
+                }
+            }
+            SettingsGroup(L("Search within the sidebar")) {
+                SettingsToggle(L("Search as you type"),
+                               detail: L("Open the sidebar with ⌃⌥B and start typing to filter its items."),
+                               isOn: Binding(get: { library.showsSidebarSearch }, set: library.setShowsSidebarSearch))
+                    .accessibilityIdentifier("settings-sidebar-type-search")
+            }
+            SettingsGroup(L("Panel Activation")) {
+                SettingsLabel(L("Keyboard shortcut")) {
+                    HStack(spacing: 8) {
+                        Text("⌃⌥B").font(.system(.callout, design: .monospaced, weight: .medium))
+                            .padding(.horizontal, 8).padding(.vertical, 4)
+                            .background(.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 5))
+                        Button(L("Show sidebar"), action: show)
+                    }
+                }
+                if library.isEnabled, let error = library.shortcutError {
+                    Text(error).font(.caption).foregroundStyle(.red)
+                }
+                SettingsToggle(L("Show tab at the screen edge"), isOn: Binding(
+                    get: { library.showsRevealIndicator }, set: library.setShowsRevealIndicator))
+                if !library.showsRevealIndicator {
+                    SettingsLabel(L("Opening delay"), detail: L("Applies when pointing at the left edge of the screen.")) {
+                        HStack(spacing: 6) {
+                            Slider(value: Binding(get: { library.edgeOpenDelay }, set: library.setEdgeOpenDelay),
+                                   in: 0.1...2, step: 0.1) { Text(L("Opening delay")) }
+                                .labelsHidden().frame(width: 126)
+                            Text(library.edgeOpenDelay.formatted(.number.precision(.fractionLength(1))
+                                .locale(Locale(identifier: language.code))) + " " + L("s"))
+                                .font(.callout).monospacedDigit().foregroundStyle(.secondary)
+                                .frame(minWidth: 35, alignment: .trailing)
+                        }
+                    }
+                }
+            }
+        }
+        .disabled(!library.isEnabled)
+    }
+}
+
+struct FullscreenSettingsLink: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Label(L("Full Screen"), systemImage: "arrow.up.left.and.arrow.down.right")
+            Image(systemName: "chevron.right").font(.caption2).accessibilityHidden(true)
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.secondary)
+        .accessibilityIdentifier("settings-open-fullscreen")
     }
 }
 
@@ -360,17 +485,19 @@ struct SettingsToggle: View {
 
 struct SettingsPicker<Selection: Hashable, Options: View>: View {
     let title: String
+    let detail: String?
     @Binding var selection: Selection
     let options: Options
 
-    init(_ title: String, selection: Binding<Selection>, @ViewBuilder options: () -> Options) {
+    init(_ title: String, detail: String? = nil, selection: Binding<Selection>, @ViewBuilder options: () -> Options) {
         self.title = title
+        self.detail = detail
         _selection = selection
         self.options = options()
     }
 
     var body: some View {
-        SettingsLabel(title) {
+        SettingsLabel(title, detail: detail) {
             Picker(title, selection: $selection) { options }
                 .pickerStyle(.menu).labelsHidden()
                 .accessibilityLabel(title)
@@ -405,15 +532,25 @@ private struct SettingsNavigationLink: View {
 
 struct DefaultBrowserSetting: View {
     @ObservedObject var model: AppModel
+    var isInWelcome = false
+
     var body: some View {
-        SettingsLabel(L("Default browser"), detail: L(model.isDefaultBrowser
-            ? "Links open in Linklet." : "Optional. Opens links from other apps in Linklet.")) {
+        SettingsLabel(L("Default browser"), detail: detail) {
             if model.isDefaultBrowser {
-                Label(L("Default"), systemImage: "checkmark.circle.fill").foregroundStyle(.secondary)
+                Label(isInWelcome ? "Linklet" : L("Default"), systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.secondary)
             } else {
-                Button(L("Make Default…"), action: model.makeDefaultBrowser)
+                Button(L(isInWelcome ? "Make Linklet Default…" : "Make Default…"), action: model.makeDefaultBrowser)
+                    .disabled(model.isMakingDefaultBrowser)
             }
         }
+    }
+
+    private var detail: String {
+        if model.isDefaultBrowser { return L("Links open in Linklet.") }
+        return L(isInWelcome
+            ? "Open links from other apps in Linklet."
+            : "Optional. Opens links from other apps in Linklet.")
     }
 }
 
@@ -491,7 +628,7 @@ struct BrowserSettingsSections: View {
 
     var body: some View {
         SettingsGroup(L("Opening in Another Browser"),
-                      note: L("The arrow beside the page address opens the browser menu. The selected browser appears first and opens the original link with ⌘1.")) {
+                      note: L("The arrow beside the address opens the browser menu. ⌘1 sends the original incoming link to the selected browser.")) {
             SettingsToggle(L("Show Open in browser button"), isOn: Binding(
                 get: { model.showsOpenInButton }, set: model.setShowsOpenInButton))
                 .accessibilityIdentifier("settings-show-open-in-button")
@@ -523,7 +660,7 @@ struct BrowserSettingsSections: View {
                         destination: target.id, model: model, draggedID: $draggedID, dropTargetID: $dropTargetID))
             }
             HStack {
-                Button(L("Refresh")) { Task { await model.refreshTargetsForSettings() } }
+                Button(L("Refresh")) { Task { await model.refreshTargets(force: true) } }
                     .disabled(model.isRefreshingTargets)
                 if model.isRefreshingTargets { ProgressView().controlSize(.small) }
             }

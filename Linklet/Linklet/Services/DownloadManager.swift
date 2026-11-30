@@ -43,8 +43,10 @@ final class DownloadItem: ObservableObject, Identifiable {
         return "doc"
     }
     var isActive: Bool { [.choosing, .downloading, .finishing].contains(state) }
+    var isTransferring: Bool { state == .downloading || state == .finishing }
     var canCancel: Bool { [.choosing, .downloading].contains(state) }
-    var fraction: Double? { expected > 0 ? min(1, Double(received) / Double(expected)) : nil }
+    var fraction: Double? { expected > 0 ? min(1, max(0, Double(received) / Double(expected))) : nil }
+    var percentComplete: String? { fraction?.formatted(.percent.precision(.fractionLength(0))) }
     var status: String {
         switch state {
         case .choosing: return L("Choose where to save")

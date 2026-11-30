@@ -79,6 +79,70 @@ final class SearchSettingsTests: XCTestCase {
         second.unregister()
     }
 
+    func testQuickSearchMasterSwitchClosesPanelsAndReleasesItsShortcut() throws {
+        let suite = "QuickSearchEnabled.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let settings = SearchSettings(defaults: defaults)
+        let model = AppModel(defaults: defaults, searchSettings: settings, discoverTargets: { [] })
+        let menu = LinkletMenuBarController(model: model, attachesToStatusBar: false, readClipboard: { nil })
+        let controller = SearchWindowController(settings: settings, reduceMotion: { true }) { _ in }
+        let shortcut = SearchShortcut(keyCode: 20, modifiers: UInt32(cmdKey | controlKey | optionKey | shiftKey), keyLabel: "3")
+        let otherHotKey = SearchHotKey(identifier: 9)
+        defer {
+            controller.close()
+            settings.setEnabled(false)
+            otherHotKey.unregister()
+            defaults.removePersistentDomain(forName: suite)
+        }
+        XCTAssertTrue(settings.isEnabled)
+        XCTAssertTrue(settings.setShortcut(shortcut))
+        settings.setEngine(.bing)
+        settings.setShowsFavoriteSites(false)
+        settings.start { controller.toggle() }
+        XCTAssertFalse(otherHotKey.register(shortcut))
+        controller.present()
+        XCTAssertTrue(controller.isVisible)
+
+        settings.setEnabled(false)
+        XCTAssertFalse(controller.isVisible)
+        XCTAssertFalse(controller.window?.isKeyWindow == true)
+        XCTAssertTrue(otherHotKey.register(shortcut))
+        settings.resumeShortcut()
+        XCTAssertNil(settings.shortcutError)
+        otherHotKey.unregister()
+        model.openQuickSearch()
+        model.toggleSearch()
+        XCTAssertNil(model.quickSearchWindow)
+        menu.refreshMenu()
+        XCTAssertFalse(menu.menu.items.contains { $0.identifier?.rawValue == "Linklet.Menu.search" })
+
+        settings.setPanelDesign(.notch)
+        controller.startNotchHover()
+        let screen = try XCTUnwrap(NSScreen.main)
+        let cutout = CGRect(x: screen.frame.midX - 80, y: screen.frame.maxY - 32, width: 160, height: 32)
+        let placement = SearchNotchPlacement(screenFrame: screen.frame, menuBarHeight: 32, hardwareNotch: cutout)
+        let edge = CGPoint(x: cutout.midX, y: screen.frame.maxY)
+        controller.pollNotchHover(at: edge, now: 1, placements: [placement])
+        controller.pollNotchHover(at: edge, now: 2, placements: [placement])
+        controller.present()
+        XCTAssertFalse(controller.isVisible)
+        let restored = SearchSettings(defaults: defaults)
+        XCTAssertFalse(restored.isEnabled)
+        XCTAssertEqual(restored.engine, .bing)
+        XCTAssertEqual(restored.panelDesign, .notch)
+        XCTAssertEqual(restored.shortcut, shortcut)
+        XCTAssertFalse(restored.showsFavoriteSites)
+
+        settings.setEnabled(true)
+        XCTAssertFalse(otherHotKey.register(shortcut))
+        menu.refreshMenu()
+        XCTAssertTrue(menu.menu.items.contains { $0.identifier?.rawValue == "Linklet.Menu.search" })
+        controller.pollNotchHover(at: edge, now: 3, placements: [placement])
+        controller.pollNotchHover(at: edge, now: 4, placements: [placement])
+        XCTAssertTrue(controller.isVisible)
+        XCTAssertTrue(SearchSettings(defaults: defaults).isEnabled)
+    }
+
     func testPreferencesPersistAndShortcutCanBeDisabled() {
         let suite = "LinkletSearchTests.\(UUID())"
         let defaults = UserDefaults(suiteName: suite)!
@@ -274,6 +338,75 @@ final class SearchSettingsTests: XCTestCase {
         XCTAssertFalse(controller.isVisible)
     }
 
+    func testNotchCannotOpenInNativeFullscreenAndClosesOnEntry() throws {
+        let suite = "SearchNativeFullscreen.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = SearchSettings(defaults: defaults)
+        settings.setPanelDesign(.notch)
+        let library = LinkLibrary(defaults: defaults)
+        library.setHidesInFullScreen(true)
+        var options: NSApplication.PresentationOptions = [.fullScreen]
+        let policy = PanelFullscreenPolicy(library: library, presentationOptions: { options }, fullscreenDisplays: { [] })
+        let controller = SearchWindowController(settings: settings, reduceMotion: { true }, fullscreenPolicy: policy) { _ in }
+        defer { controller.close() }
+
+        controller.present()
+        XCTAssertFalse(controller.window?.isVisible == true)
+        controller.toggle()
+        XCTAssertFalse(controller.window?.isVisible == true)
+
+        options = [.autoHideDock, .autoHideMenuBar]
+        controller.toggle()
+        XCTAssertTrue(controller.isVisible)
+        options = [.fullScreen]
+        controller.pollNotchHover(at: .zero, now: 1, placements: [])
+        XCTAssertFalse(controller.window?.isVisible == true, "Entering fullscreen orders out the native window immediately")
+        XCTAssertFalse(controller.window?.isKeyWindow == true)
+    }
+
+    func testNotchHoverAndManualOpeningUseBorderlessFullscreenPreference() async throws {
+        let suite = "SearchBorderlessFullscreen.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = SearchSettings(defaults: defaults)
+        settings.setPanelDesign(.notch)
+        let library = LinkLibrary(defaults: defaults)
+        library.setEnabled(false)
+        let screen = try XCTUnwrap(NSScreen.main)
+        let display = try XCTUnwrap(FullscreenWindows.displayID(of: screen))
+        var blocked: Set<CGDirectDisplayID> = [display]
+        let policy = PanelFullscreenPolicy(library: library, presentationOptions: { [] }, fullscreenDisplays: { blocked })
+        let controller = SearchWindowController(settings: settings, reduceMotion: { true }, fullscreenPolicy: policy) { _ in }
+        defer { controller.close() }
+        let cutout = CGRect(x: screen.frame.midX - 80, y: screen.frame.maxY - 32, width: 160, height: 32)
+        let placement = SearchNotchPlacement(screenFrame: screen.frame, menuBarHeight: 32, hardwareNotch: cutout)
+        let edge = CGPoint(x: cutout.midX, y: screen.frame.maxY)
+        let outside = CGPoint(x: cutout.midX, y: screen.frame.midY)
+
+        controller.pollNotchHover(at: edge, now: 1, placements: [placement])
+        controller.pollNotchHover(at: edge, now: 2, placements: [placement])
+        XCTAssertTrue(controller.isVisible, "Fullscreen hiding is opt-in")
+
+        library.setHidesInFullScreen(true)
+        for _ in 0..<20 where controller.window?.isVisible == true {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertFalse(controller.window?.isVisible == true)
+        controller.pollNotchHover(at: outside, now: 3, placements: [placement])
+        controller.pollNotchHover(at: edge, now: 4, placements: [placement])
+        controller.pollNotchHover(at: edge, now: 5, placements: [placement])
+        XCTAssertFalse(controller.isVisible)
+        controller.toggle()
+        XCTAssertFalse(controller.isVisible)
+
+        blocked = []
+        controller.pollNotchHover(at: edge, now: 6, placements: [placement])
+        XCTAssertFalse(controller.isVisible, "Time spent hovering over fullscreen does not count as opening intent")
+        controller.pollNotchHover(at: edge, now: 6.2, placements: [placement])
+        XCTAssertTrue(controller.isVisible)
+    }
+
     func testNotchFitsNativeEditorTextAndCapsWidthWhilePreservingFocus() throws {
         let suite = "LinkletAdaptiveSearchWidthTests.\(UUID())"
         let defaults = UserDefaults(suiteName: suite)!
@@ -412,6 +545,59 @@ final class SearchSettingsTests: XCTestCase {
         }
     }
 
+    func testVerticalWheelScrollsBookmarksHorizontallyInBothSearchDesigns() async throws {
+        let suite = "LinkletSearchBookmarkWheel.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = SearchSettings(defaults: defaults) { _ in throw URLError(.resourceUnavailable) }
+        for index in 1...16 {
+            _ = try settings.addFavoriteSite(name: "Saved bookmark number \(index)", address: "example.com/\(index)")
+        }
+        let controller = SearchWindowController(settings: settings, reduceMotion: { true }) { _ in }
+        defer { controller.close() }
+        let screenTop = try XCTUnwrap(NSScreen.screens.first).frame.maxY
+
+        func overflowingScrollView(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView, scroll.contentView.documentRect.width > scroll.contentSize.width {
+                return scroll
+            }
+            return view.subviews.lazy.compactMap { overflowingScrollView(in: $0) }.first
+        }
+
+        func sendWheel(_ lines: Int32, at screenPoint: NSPoint, to window: NSWindow) throws {
+            let event = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .line,
+                                             wheelCount: 1, wheel1: lines, wheel2: 0, wheel3: 0))
+            event.location = CGPoint(x: screenPoint.x, y: screenTop - screenPoint.y)
+            window.sendEvent(try XCTUnwrap(NSEvent(cgEvent: event)))
+        }
+
+        for design in SearchPanelDesign.allCases {
+            settings.setPanelDesign(design)
+            controller.present()
+            let window = try XCTUnwrap(controller.window)
+            let content = try XCTUnwrap(window.contentView)
+            for _ in 0..<30 {
+                content.layoutSubtreeIfNeeded()
+                if overflowingScrollView(in: content) != nil { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let scroll = try XCTUnwrap(overflowingScrollView(in: content), design.rawValue)
+            let clip = scroll.contentView
+            let initial = clip.bounds.origin
+            let withinStrip = clip.convert(NSPoint(x: clip.bounds.midX, y: clip.bounds.midY), to: nil)
+            let withinInput = controller.input.convert(NSPoint(x: controller.input.bounds.midX,
+                                                                y: controller.input.bounds.midY), to: nil)
+            try sendWheel(-3, at: window.convertPoint(toScreen: withinInput), to: window)
+            XCTAssertEqual(clip.bounds.origin, initial, design.rawValue)
+            let wheelLocation = window.convertPoint(toScreen: withinStrip)
+            try sendWheel(-3, at: wheelLocation, to: window)
+            XCTAssertGreaterThan(clip.bounds.minX, initial.x, design.rawValue)
+            XCTAssertEqual(clip.bounds.minY, initial.y, design.rawValue)
+            try sendWheel(100, at: wheelLocation, to: window)
+            XCTAssertEqual(clip.bounds.minX, initial.x, accuracy: 1, design.rawValue)
+        }
+    }
+
     func testSwitchingDesignKeepsSearchFocusAndKeyboardNavigationAcrossTenBookmarks() throws {
         let suite = "LinkletSearchDesignKeyboardTests.\(UUID())"
         let defaults = UserDefaults(suiteName: suite)!
@@ -500,6 +686,33 @@ final class SearchSettingsTests: XCTestCase {
         XCTAssertEqual(SearchSettings(defaults: defaults).favoriteSites.map(\.name), ["Swift language"])
         reloaded.setShowsFavoriteSites(false)
         XCTAssertFalse(SearchSettings(defaults: defaults).showsFavoriteSites)
+    }
+
+    func testNotchReleasesItsWindowBeforeHandingOffASubmittedURL() async throws {
+        let suite = "NotchBrowserHandoff.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = SearchSettings(defaults: defaults)
+        settings.setPanelDesign(.notch)
+        let url = try XCTUnwrap(URL(string: "https://example.com/"))
+        var submitted: URL?
+        var panelWasVisibleAtHandoff: Bool?
+        weak var panel: NSWindow?
+        let controller = SearchWindowController(settings: settings, reduceMotion: { false }) { destination in
+            submitted = destination
+            panelWasVisibleAtHandoff = panel?.isVisible
+        }
+        panel = controller.window
+        defer { controller.close() }
+
+        controller.present()
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertTrue(panel?.isVisible == true)
+        controller.input.stringValue = url.absoluteString
+        controller.submit()
+        XCTAssertEqual(submitted, url)
+        XCTAssertEqual(panelWasVisibleAtHandoff, false)
+        XCTAssertFalse(panel?.isKeyWindow == true)
     }
 
     func testPanelResetsQueryAndTemporaryEngineAndSubmitsOrdinaryURL() throws {

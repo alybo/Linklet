@@ -12,7 +12,7 @@ enum PreviewWindowBehavior: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .hide: return L("Hide")
+        case .hide: return L("Close previews")
         case .keepOpen: return L("Keep open")
         case .stayOnTop: return L("Keep on top")
         }
@@ -20,11 +20,18 @@ enum PreviewWindowBehavior: String, CaseIterable, Identifiable {
 
     var detail: String {
         switch self {
-        case .hide: return L("The preview hides when you switch to another app.")
-        case .keepOpen: return L("The preview stays open; other windows can appear in front of it.")
-        case .stayOnTop: return L("The preview stays visible above other applications.")
+        case .hide: return L("Preview windows close when you switch to another app.")
+        case .keepOpen: return L("Preview windows stay open. Other windows can appear in front of them.")
+        case .stayOnTop: return L("Preview windows stay visible above other apps.")
         }
     }
+}
+
+enum WelcomeMode: CaseIterable, Identifiable {
+    case quickPreview, browser
+
+    var id: Self { self }
+    var title: String { L(self == .browser ? "Browser Mode" : "Quick Preview") }
 }
 
 @MainActor
@@ -57,6 +64,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var targets: [BrowserTarget] = []
     @Published private(set) var isRefreshingTargets = false
     @Published private(set) var isDefaultBrowser = false
+    @Published private(set) var isMakingDefaultBrowser = false
     @Published private(set) var isLaunchAtLoginEnabled = false
     @Published private(set) var showsFullURL: Bool
     @Published private(set) var showsOpenInButton: Bool
@@ -76,20 +84,38 @@ final class AppModel: ObservableObject {
     @Published private(set) var isAdBlockingEnabled: Bool
 
     private let defaults: UserDefaults
-    private let discoverTargets: () -> [BrowserTarget]
-    private let discoverTargetsAsync: (@Sendable () async -> [BrowserTarget])?
-    private var discoveryTask: Task<[BrowserTarget], Never>?
+    private let discoverTargets: @MainActor () async -> [BrowserTarget]
+    private var discoveryTask: Task<Void, Never>?
+    private var didDiscoverTargets = false
     private let launchService = BrowserLaunchService()
     private let defaultBrowserService: DefaultBrowserService
-    private lazy var previewWindowController = PreviewWindowController(model: self)
+    private(set) lazy var panelFullscreenPolicy = PanelFullscreenPolicy(library: linkLibrary)
+    private var ownedPreviewWindowController: PreviewWindowController?
+    private var previewWindowController: PreviewWindowController {
+        if let ownedPreviewWindowController { return ownedPreviewWindowController }
+        let controller = PreviewWindowController(model: self)
+        ownedPreviewWindowController = controller
+        return controller
+    }
     private weak var searchOwner: AppModel?
-    private lazy var ownedSearchWindowController = SearchWindowController(settings: searchSettings) { [weak self] url in
-        self?.showPreview(url: url)
-    }
+    private var ownedSearchWindowController: SearchWindowController?
     private var searchWindowController: SearchWindowController {
-        searchOwner?.searchWindowController ?? ownedSearchWindowController
+        if let searchOwner { return searchOwner.searchWindowController }
+        if let ownedSearchWindowController { return ownedSearchWindowController }
+        let controller = SearchWindowController(settings: searchSettings, fullscreenPolicy: panelFullscreenPolicy) { [weak self] url in
+            self?.showPreview(url: url)
+        }
+        ownedSearchWindowController = controller
+        return controller
     }
-    private lazy var sidebarWindowController = SidebarWindowController(model: self)
+    var quickSearchWindow: NSWindow? { (searchOwner ?? self).ownedSearchWindowController?.window }
+    private var ownedSidebarWindowController: SidebarWindowController?
+    private var sidebarWindowController: SidebarWindowController {
+        if let ownedSidebarWindowController { return ownedSidebarWindowController }
+        let controller = SidebarWindowController(model: self)
+        ownedSidebarWindowController = controller
+        return controller
+    }
     private var settingsWindowController: SettingsWindowController?
     var settingsWindow: NSWindow? { settingsWindowController?.window }
     private lazy var welcomeWindowController = WelcomeWindowController(model: self)
@@ -108,6 +134,7 @@ final class AppModel: ObservableObject {
         searchSettings: SearchSettings? = nil,
         linkLibrary: LinkLibrary? = nil,
         windowRegistry: BrowserWindowRegistry? = nil,
+        adBlockService: AdBlockService? = nil,
         pageTranslation: PageTranslationController? = nil,
         defaultBrowserService: DefaultBrowserService = DefaultBrowserService(),
         discoverTargets: (() -> [BrowserTarget])? = nil,
@@ -117,10 +144,15 @@ final class AppModel: ObservableObject {
         self.defaultBrowserService = defaultBrowserService
         self.searchSettings = searchSettings ?? SearchSettings(defaults: defaults)
         self.linkLibrary = linkLibrary ?? LinkLibrary(defaults: defaults)
-        self.discoverTargets = discoverTargets ?? { BrowserDiscoveryService().discoverTargets() }
-        self.discoverTargetsAsync = discoverTargetsAsync ?? (discoverTargets == nil ? {
-            await Task.detached(priority: .utility) { BrowserDiscoveryService().discoverTargets() }.value
-        } : nil)
+        if let discoverTargetsAsync {
+            self.discoverTargets = discoverTargetsAsync
+        } else if let discoverTargets {
+            self.discoverTargets = { discoverTargets() }
+        } else {
+            self.discoverTargets = {
+                await Task.detached(priority: .utility) { BrowserDiscoveryService().discoverTargets() }.value
+            }
+        }
         settingsPage = SettingsPage.restoring(defaults.string(forKey: "settingsPage"))
         manualTargetOrder = defaults.stringArray(forKey: "manualTargetOrder") ?? []
         preferredTargetID = defaults.string(forKey: PreferenceKey.preferredTargetID)
@@ -129,8 +161,8 @@ final class AppModel: ObservableObject {
         self.windowGeometry = windowGeometry ?? WindowGeometryService(defaults: defaults)
         let registry = windowRegistry ?? BrowserWindowRegistry(downloads: DownloadManager(defaults: defaults))
         self.windowRegistry = registry
-        let blocker = AdBlockService(defaults: defaults)
-        adBlockService = blocker
+        let blocker = adBlockService ?? AdBlockService(defaults: defaults)
+        self.adBlockService = blocker
         previewSession = PreviewSession(adBlockService: blocker, siteData: data, windowRegistry: registry,
                                         translationPreferences: PageTranslationPreferences(defaults: defaults), pageTranslation: pageTranslation)
         isAdBlockingEnabled = blocker.isEnabled
@@ -165,10 +197,7 @@ final class AppModel: ObservableObject {
             guard let self, let target = self.preferredTarget else { return }
             self.openOriginalURL(in: target)
         }
-        previewSession.onSiteLoaded = { [weak self] url in
-            guard let settings = self?.searchSettings else { return }
-            Task { await settings.ensureIcon(for: url, refresh: true) }
-        }
+        previewSession.siteIconSettings = self.searchSettings
         previewSession.history = self.linkLibrary
         previewSession.makePopup = { [weak self] configuration, parent, features in
             WebPopupWindowController(configuration: configuration, parent: parent, features: features, model: self)
@@ -245,27 +274,29 @@ final class AppModel: ObservableObject {
         return [preferredTarget] + visibleTargets.filter { $0.id != preferredTarget.id }
     }
 
-    func refreshTargets() {
-        applyDiscoveredTargets(discoverTargets())
-    }
-
-    func refreshTargetsForSettings() async {
-        if let discoveryTask { _ = await discoveryTask.value; return }
-        guard let discoverTargetsAsync else { refreshTargets(); return }
-        isRefreshingTargets = true
-        let task = Task { await discoverTargetsAsync() }
+    func refreshTargets(force: Bool = false) async {
+        if let searchOwner { await searchOwner.refreshTargets(force: force); return }
+        if let discoveryTask { await discoveryTask.value; return }
+        guard force || !didDiscoverTargets else { return }
+        for preview in allPreviewModels { preview.isRefreshingTargets = true }
+        let task = Task { [weak self, discoverTargets] in
+            let found = await discoverTargets()
+            guard let self else { return }
+            self.applyDiscoveredTargets(found)
+            self.didDiscoverTargets = true
+            self.discoveryTask = nil
+            for preview in self.allPreviewModels { preview.isRefreshingTargets = false }
+        }
         discoveryTask = task
-        let found = await task.value
-        applyDiscoveredTargets(found)
-        discoveryTask = nil
-        isRefreshingTargets = false
+        await task.value
     }
 
     private func applyDiscoveredTargets(_ found: [BrowserTarget]) {
-        if targets != found { targets = found }
+        for preview in allPreviewModels where preview.targets != found { preview.targets = found }
         let newIDs = targets.map(\.id).filter { !manualTargetOrder.contains($0) }
         if !newIDs.isEmpty {
             manualTargetOrder.append(contentsOf: newIDs)
+            childPreviewModels.forEach { $0.manualTargetOrder = manualTargetOrder }
             defaults.set(manualTargetOrder, forKey: "manualTargetOrder")
         }
         // Preserve the effective browser when migrating from usage-based ordering.
@@ -278,7 +309,7 @@ final class AppModel: ObservableObject {
     }
 
     func startSearchShortcut() {
-        // Prepare the panel once; the hotkey path performs no asynchronous work.
+        // Prepare the panel and the notch's pointer monitoring once.
         searchWindowController.startNotchHover()
         searchSettings.start { [weak self] in self?.toggleSearch() }
     }
@@ -294,36 +325,41 @@ final class AppModel: ObservableObject {
 
     func showDownloads() { sidebarWindowController.showDownloads() }
 
-    func toggleSearch() { searchWindowController.toggle() }
+    func toggleSearch() {
+        guard searchSettings.isEnabled else { return }
+        searchWindowController.toggle()
+    }
 
     func openQuickSearch() {
+        guard searchSettings.isEnabled else { return }
         closeWelcome()
         searchWindowController.present()
     }
 
     func handleIncoming(urls: [URL]) {
-        if let query = urls.compactMap(SearchRequest.query).first {
-            showPreview(url: searchSettings.engine.searchURL(for: query))
-            return
+        let destinations = urls.lazy.compactMap { url -> URL? in
+            if let query = SearchRequest.query(from: url) { return self.searchSettings.engine.searchURL(for: query) }
+            return URLPolicy.canPreview(url) ? url : nil
         }
-        guard let url = urls.first(where: URLPolicy.canPreview) else {
+        guard let first = destinations.first else {
             statusMessage = L("Linklet received no previewable web links.")
             return
         }
-
-        showPreview(url: url)
+        showPreview(url: first)
+        if opensLinksInNewWindows {
+            for url in destinations.dropFirst() { showPreviewInNewWindow(url: url) }
+        }
     }
 
     func showPreview(url: URL, restoring position: PagePosition? = nil) {
         guard URLPolicy.canPreview(url) else { return }
-        closeWelcome()
+        prepareForWebPreview()
         // A first link opens immediately with temporary data; persistence remains opt-in.
         if !siteData.hasChosenMode { siteData.markModeChosen() }
         if opensLinksInNewWindows, hasVisiblePreviewWindow {
             showPreviewInNewWindow(url: url, restoring: position)
             return
         }
-        searchWindowController.close()
         previewSession.endSession(resetTemporaryData: false)
         previewWindowController.show(url: url, restoring: position)
     }
@@ -335,17 +371,38 @@ final class AppModel: ObservableObject {
 
     func restoreClosedWindow() {
         guard let closed = windowRegistry.takeLastClosedWindow() else { return }
-        closeWelcome()
+        prepareForWebPreview()
         if !siteData.hasChosenMode { siteData.markModeChosen() }
         showPreviewInNewWindow(url: closed.url, restoring: closed.position)
     }
 
+    private func prepareForWebPreview() {
+        closeWelcome()
+        dismissTransientPanels()
+    }
+
+    private func dismissTransientPanels(from sidebar: SidebarWindowController? = nil) {
+        let owner = searchOwner ?? self
+        owner.ownedSearchWindowController?.dismissForWebPreview()
+        (sidebar ?? owner.ownedSidebarWindowController)?.dismissForWebPreview()
+    }
+
+    func activatePreviewWindow(_ id: UUID, from sidebar: SidebarWindowController? = nil) {
+        dismissTransientPanels(from: sidebar)
+        windowRegistry.activate(id)
+    }
+
     func previewDidEnd() {
         previewSession.endSession()
-        if siteData.isEnabled { Task { await siteData.refresh() } }
         onPreviewClosed?()
         updateDockVisibilitySoon()
         if onPreviewClosed == nil { focusRemainingPreviewWindowSoon() }
+    }
+
+    func previewWindowDidClose(_ controller: PreviewWindowController) {
+        guard ownedPreviewWindowController === controller else { return }
+        ownedPreviewWindowController = nil
+        previewDidEnd()
     }
 
     func startSiteDataMaintenance() {
@@ -361,6 +418,26 @@ final class AppModel: ObservableObject {
     func setSavesSiteData(_ enabled: Bool) async {
         closeAllPreviewWindows()
         await siteData.setEnabled(enabled)
+    }
+
+    func applyWelcomeMode(_ mode: WelcomeMode) async {
+        let isBrowserMode = mode == .browser
+        linkLibrary.setHistoryMode(isBrowserMode ? .saved : .disabled)
+        setOpensLinksInNewWindows(isBrowserMode)
+        setPreviewWindowBehavior(isBrowserMode ? .keepOpen : .hide)
+        if siteData.isEnabled == isBrowserMode {
+            siteData.markModeChosen()
+        } else {
+            await setSavesSiteData(isBrowserMode)
+        }
+    }
+
+    var currentWelcomeMode: WelcomeMode? {
+        switch (linkLibrary.historyMode, siteData.isEnabled, opensLinksInNewWindows, previewWindowBehavior) {
+        case (.disabled, false, false, .hide): return .quickPreview
+        case (.saved, true, true, .keepOpen): return .browser
+        default: return nil
+        }
     }
 
     func deleteSiteData(_ record: WKWebsiteDataRecord?) async {
@@ -386,7 +463,10 @@ final class AppModel: ObservableObject {
     }
 
     func makeDefaultBrowser() {
+        guard !isMakingDefaultBrowser else { return }
+        isMakingDefaultBrowser = true
         Task {
+            defer { isMakingDefaultBrowser = false }
             do {
                 try await defaultBrowserService.makeLinkletDefault()
                 refreshDefaultBrowserStatus()
@@ -476,12 +556,12 @@ final class AppModel: ObservableObject {
     }
 
     func setKeepsPreviewVisibleWhenInactive(_ enabled: Bool) {
-        keepsPreviewVisibleWhenInactive = enabled
+        allPreviewModels.forEach { $0.keepsPreviewVisibleWhenInactive = enabled }
         defaults.set(enabled, forKey: PreferenceKey.keepsPreviewVisibleWhenInactive)
     }
 
     func setKeepsPreviewAboveOtherWindows(_ enabled: Bool) {
-        keepsPreviewAboveOtherWindows = enabled
+        allPreviewModels.forEach { $0.keepsPreviewAboveOtherWindows = enabled }
         defaults.set(enabled, forKey: PreferenceKey.keepsPreviewAboveOtherWindows)
     }
 
@@ -492,6 +572,7 @@ final class AppModel: ObservableObject {
     }
 
     func showWelcome() {
+        refreshDefaultBrowserStatus()
         isWelcomeVisible = true
         welcomeWindowController.present()
         defaults.set(true, forKey: "hasShownWelcome")
@@ -567,10 +648,10 @@ final class AppModel: ObservableObject {
     }
 
     func closeAllWindows() {
+        dismissTransientPanels()
         closeWelcome()
         closeAllPreviewWindows()
         settingsWindowController?.close()
-        if sidebarActionHandler == nil { sidebarWindowController.hide() }
         updateDockVisibilitySoon()
     }
 
@@ -590,7 +671,7 @@ final class AppModel: ObservableObject {
     }
 
     private func showPreviewInNewWindow(url: URL, restoring position: PagePosition? = nil) {
-        let referenceFrame = windowRegistry.lastVisibleFrame
+        let referenceFrame = windowRegistry.lastVisibleFrame(on: PreviewWindowAppearance.screenAtPointer)
         let child = AppModel(
             defaults: defaults,
             siteData: siteData,
@@ -598,11 +679,12 @@ final class AppModel: ObservableObject {
             searchSettings: searchSettings,
             linkLibrary: linkLibrary,
             windowRegistry: windowRegistry,
-            discoverTargets: discoverTargets,
-            discoverTargetsAsync: discoverTargetsAsync
+            adBlockService: adBlockService
         )
         child.searchOwner = self
-        child.refreshTargets()
+        child.targets = targets
+        child.isDefaultBrowser = isDefaultBrowser
+        child.isRefreshingTargets = isRefreshingTargets
         if let referenceFrame {
             child.previewWindowController.positionInitially(after: referenceFrame)
         }
@@ -633,19 +715,20 @@ final class AppModel: ObservableObject {
     }
 
     func makeAppVisibleInDock() {
-        NSApp.setActivationPolicy(.regular)
+        if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
     }
 
     private func focusRemainingPreviewWindowSoon() {
         guard !windowRegistry.isClosingFromSidebar else { return }
         DispatchQueue.main.async { [weak self] in
-            guard let self, NSApp.isActive else { return }
+            guard let self, NSApp.isActive, NSApp.keyWindow == nil else { return }
             self.windowRegistry.activateLastWindow()
         }
     }
 
     private func updateDockVisibility() {
-        NSApp.setActivationPolicy(hasOpenWindows || downloads.hasActiveDownloads ? .regular : .accessory)
+        let policy: NSApplication.ActivationPolicy = hasOpenWindows || downloads.hasActiveDownloads ? .regular : .accessory
+        if NSApp.activationPolicy() != policy { NSApp.setActivationPolicy(policy) }
     }
 
     private static func bool(

@@ -30,17 +30,19 @@ final class BrowserWindowRegistry: ObservableObject {
     private final class Entry {
         weak var window: NSWindow?
         weak var session: PreviewSession?
+        weak var geometry: WebsiteWindowGeometry?
         let parentID: UUID?
         var observations = Set<AnyCancellable>()
 
-        init(window: NSWindow, session: PreviewSession, parentID: UUID?) {
+        init(window: NSWindow, session: PreviewSession, parentID: UUID?, geometry: WebsiteWindowGeometry?) {
             self.window = window
             self.session = session
             self.parentID = parentID
+            self.geometry = geometry
         }
     }
 
-    private var remembersClosedWindows = true
+    private(set) var isClosingAll = false
     private var entries: [UUID: Entry] = [:]
     private var order: [UUID] = []
     private var refreshIsScheduled = false
@@ -51,11 +53,19 @@ final class BrowserWindowRegistry: ObservableObject {
     var hasWindows: Bool { entries.values.contains { $0.window != nil } }
     var activeSessions: [PreviewSession] { entries.values.compactMap(\.session) }
     var hasVisibleWindows: Bool { entries.values.contains { $0.window?.isVisible == true } }
-    var lastVisibleFrame: NSRect? {
+    func lastVisibleFrame(on screen: NSScreen?) -> NSRect? {
         order.reversed().compactMap { id -> NSRect? in
-            guard let window = entries[id]?.window, window.isVisible else { return nil }
+            guard let window = entries[id]?.window, window.isVisible,
+                  screen == nil || window.screen?.frame == screen?.frame else { return nil }
             return window.frame
         }.first
+    }
+
+    func geometries(for site: String, excluding current: WebsiteWindowGeometry) -> [WebsiteWindowGeometry] {
+        order.compactMap { id in
+            guard let geometry = entries[id]?.geometry, geometry !== current, geometry.siteKey == site else { return nil }
+            return geometry
+        }
     }
 
     func retain(_ controller: WebPopupWindowController) {
@@ -66,11 +76,11 @@ final class BrowserWindowRegistry: ObservableObject {
         webWindows.filter { $0.value.openerID == id && $0.value.session.isActive }
     }
 
-    func register(_ window: NSWindow, session: PreviewSession, parentID: UUID? = nil) {
+    func register(_ window: NSWindow, session: PreviewSession, parentID: UUID? = nil, geometry: WebsiteWindowGeometry? = nil) {
         let id = session.windowID
         if entries[id]?.window === window { refresh(); return }
         if entries[id] == nil { order.append(id) }
-        let entry = Entry(window: window, session: session, parentID: parentID)
+        let entry = Entry(window: window, session: session, parentID: parentID, geometry: geometry)
         entries[id] = entry
         // ObservableObject announces before its properties change. Read them on
         // the next run-loop turn and coalesce WebKit's frequent progress events.
@@ -87,13 +97,13 @@ final class BrowserWindowRegistry: ObservableObject {
     }
 
     func unregister(_ id: UUID) {
-        if remembersClosedWindows, let info = windows.first(where: { $0.id == id }),
-           let url = info.url, URLPolicy.canPreview(url) {
-            closedWindows.append(ClosedWindow(url: url, position: entries[id]?.session?.closedWindowPosition))
+        guard let entry = entries.removeValue(forKey: id) else { return }
+        if !isClosingAll, let session = entry.session, session.isActive, !session.isWelcome,
+           let url = session.currentURL, URLPolicy.canPreview(url) {
+            closedWindows.append(ClosedWindow(url: url, position: session.closedWindowPosition))
             if closedWindows.count > 20 { closedWindows.removeFirst(closedWindows.count - 20) }
         }
         if lastActiveWindowID == id { lastActiveWindowID = nil }
-        entries.removeValue(forKey: id)
         order.removeAll { $0 == id }
         // Keep the controller alive until all willClose observers and its delegate
         // finish detaching the page. Notification delivery order is unspecified.
@@ -129,8 +139,8 @@ final class BrowserWindowRegistry: ObservableObject {
     func closeAll() {
         // Closing for termination or deleting private data must not retain a reopen stack.
         closedWindows.removeAll()
-        remembersClosedWindows = false
-        defer { remembersClosedWindows = true }
+        isClosingAll = true
+        defer { isClosingAll = false }
         let windows = entries.values.compactMap(\.window)
         // Used before changing/deleting website data as well as by Close All.
         // Preserve the previous unconditional close semantics for that operation.

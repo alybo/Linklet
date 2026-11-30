@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import Combine
 import WebKit
 import CryptoKit
@@ -12,9 +13,12 @@ final class AdBlockService: ObservableObject {
     static let enabledKey = "adGuardBlockingEnabled"
     static let siteOverridesKey = "adGuardSiteOverrides"
     private static let attemptKey = "adGuardLastUpdateAttempt"
+    private nonisolated static let compiledPrefix = "linklet-adguard-v1-"
     private let defaults: UserDefaults
     private let fetchFilters: @Sendable () async throws -> [String]
     private let cacheURL: URL
+    private let usesSharedCache: Bool
+    private let temporaryCache: URL?
     private let store: WKContentRuleListStore
     private let controllers = NSHashTable<WKUserContentController>.weakObjects()
     private let logger = Logger(subsystem: "Linklet", category: "AdGuard")
@@ -28,6 +32,9 @@ final class AdBlockService: ObservableObject {
     private var sourceJSON: String?
     private var policyRevision = 0
     private var policyUpdate: Task<Void, Never>?
+    private var compilationsInFlight = 0
+    private var cacheCleanupNeeded = false
+    private var cacheCleanup: Task<Void, Never>?
     var hasActiveRules: Bool { isEnabled || siteOverrides.values.contains(true) }
 
     init(defaults: UserDefaults = .standard, cacheDirectory: URL? = nil,
@@ -41,8 +48,14 @@ final class AdBlockService: ObservableObject {
                 result[host] = enabled
             }
         }
-        let directory = cacheDirectory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let sharedProfile = defaults === UserDefaults.standard &&
+            ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
+        let isolatedCache = cacheDirectory == nil && !sharedProfile
+            ? FileManager.default.temporaryDirectory.appendingPathComponent("Linklet-AdGuard-\(UUID())", isDirectory: true) : nil
+        let directory = cacheDirectory ?? isolatedCache ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Linklet/AdGuard", isDirectory: true)
+        temporaryCache = isolatedCache
+        usesSharedCache = cacheDirectory == nil && sharedProfile
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         cacheURL = directory.appendingPathComponent("rules-v1.json")
         store = WKContentRuleListStore(url: directory)!
@@ -52,10 +65,21 @@ final class AdBlockService: ObservableObject {
                 Task { @MainActor in self?.checkForUpdates() }
             }
             checkForUpdates()
+            if hasActiveRules {
+                Task { @MainActor [weak self] in await self?.prepareIfEnabled() }
+            } else {
+                cacheCleanupNeeded = true
+                scheduleCacheCleanup()
+            }
         }
     }
 
-    deinit { timer?.invalidate() }
+    deinit {
+        timer?.invalidate()
+        if let temporaryCache {
+            Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: temporaryCache) }
+        }
+    }
 
     func setEnabled(_ enabled: Bool) {
         guard isEnabled != enabled else { return }
@@ -204,6 +228,7 @@ final class AdBlockService: ObservableObject {
     }
 
     func waitForUpdate() async { await update?.value }
+    func waitForCacheCleanup() async { await cacheCleanup?.value }
 
     private func install(_ candidate: WKContentRuleList) {
         let previous = ruleList
@@ -212,16 +237,21 @@ final class AdBlockService: ObservableObject {
             if let previous { controller.remove(previous) }
             if hasActiveRules { controller.add(candidate) }
         }
-        // A content hash avoids overwriting the last working compilation on failure.
-        // Remove obsolete compiled versions, keeping the active list and JSON fallback.
-        if let previous, previous.identifier != candidate.identifier {
-            store.removeContentRuleList(forIdentifier: previous.identifier) { _ in }
-        }
+        if previous?.identifier != candidate.identifier { cacheCleanupNeeded = true }
     }
 
     private func compileAndInstall(_ json: String) async throws {
         try Task.checkCancellation()
         sourceJSON = json
+        // WebKit must not look up or install an identifier while maintenance
+        // is removing it. Existing controllers keep their installed list.
+        while let cacheCleanup { await cacheCleanup.value }
+        try Task.checkCancellation()
+        compilationsInFlight += 1
+        defer {
+            compilationsInFlight -= 1
+            scheduleCacheCleanup()
+        }
         while true {
             try Task.checkCancellation()
             let revision = policyRevision
@@ -237,6 +267,33 @@ final class AdBlockService: ObservableObject {
             install(candidate)
             errorMessage = nil
             return
+        }
+    }
+
+    private func scheduleCacheCleanup() {
+        guard cacheCleanupNeeded, compilationsInFlight == 0, cacheCleanup == nil,
+              ruleList != nil || !hasActiveRules else { return }
+        let active = ruleList?.identifier
+        if usesSharedCache, let bundleID = Bundle.main.bundleIdentifier,
+           NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            .contains(where: { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }) {
+            return
+        }
+        cacheCleanupNeeded = false
+        cacheCleanup = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { cacheCleanup = nil }
+            guard let identifiers = await store.availableIdentifiers() else {
+                cacheCleanupNeeded = true
+                return
+            }
+            for identifier in identifiers where identifier != active && identifier.hasPrefix(Self.compiledPrefix) {
+                do { try await store.removeContentRuleList(forIdentifier: identifier) }
+                catch {
+                    cacheCleanupNeeded = true
+                    logger.debug("Cannot remove obsolete AdGuard rules: \(error.localizedDescription, privacy: .public)")
+                }
+            }
         }
     }
 
@@ -266,7 +323,7 @@ final class AdBlockService: ObservableObject {
     private func compile(_ json: String) async throws -> WKContentRuleList {
         let identifier = await Task.detached(priority: .utility) {
             let digest = SHA256.hash(data: Data(json.utf8)).map { String(format: "%02x", $0) }.joined()
-            return "linklet-adguard-v1-" + digest
+            return Self.compiledPrefix + digest
         }.value
         if let cached = try? await store.contentRuleList(forIdentifier: identifier) { return cached }
         guard let compiled = try await store.compileContentRuleList(forIdentifier: identifier, encodedContentRuleList: json) else {
@@ -298,15 +355,14 @@ final class AdBlockService: ObservableObject {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 60
-        let session = URLSession(configuration: configuration)
-        defer { session.invalidateAndCancel() }
+        configuration.httpShouldSetCookies = false
+        configuration.urlCredentialStorage = nil
         var texts: [String] = []
         for id in [2, 1] {
             let url = URL(string: "https://filters.adtidy.org/extension/safari/filters/\(id)_optimized.txt")!
-            let (data, response) = try await session.data(from: url)
-            guard let response = response as? HTTPURLResponse, response.statusCode == 200,
-                  response.url?.scheme == "https", data.count <= 15_000_000,
-                  let text = String(data: data, encoding: .utf8) else { throw BlockerError.invalidFilters }
+            let (data, _) = try await BoundedHTTPTransfer.fetch(URLRequest(url: url), configuration: configuration,
+                                                              limit: 15_000_000, requiredHost: url.host) { $0 == 200 }
+            guard let text = String(data: data, encoding: .utf8) else { throw BlockerError.invalidFilters }
             try validateFilter(text)
             texts.append(text)
         }
