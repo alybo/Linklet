@@ -2056,6 +2056,182 @@ final class LinkLibraryTests: XCTestCase {
 
 @MainActor
 final class WebPopupTests: XCTestCase {
+    func testOpeningMotionSettlesAtTheExactFrame() {
+        let destination = NSRect(x: 270, y: 180, width: 920, height: 650)
+        let motion = PreviewWindowOpeningMotion(destination: destination)
+
+        XCTAssertEqual(PreviewWindowOpeningMotion.duration, 0.4)
+        XCTAssertEqual(motion.frame(at: 0).midX, destination.midX, accuracy: 0.001)
+        XCTAssertEqual(motion.frame(at: 0).width, destination.width * 0.88, accuracy: 0.001)
+        XCTAssertGreaterThan(motion.frame(at: 0.54).width, destination.width)
+        XCTAssertLessThan(motion.frame(at: 0.81).width, destination.width)
+        XCTAssertEqual(motion.frame(at: 1), destination)
+    }
+
+    func testPreviewAndClickedLinkLoadDuringTheOpeningAnimation() async throws {
+        try XCTSkipIf(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        let server = try PopupHTTPFixture()
+        let port = try await server.start()
+        let suite = "WindowOpening.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        let downloads = DownloadManager(defaults: defaults) { _ in file }
+        let model = AppModel(defaults: defaults, windowRegistry: BrowserWindowRegistry(downloads: downloads), discoverTargets: { [] })
+        model.setKeepsPreviewVisibleWhenInactive(true)
+        defer {
+            model.closeAllWindows()
+            downloads.cancelAll()
+            try? FileManager.default.removeItem(at: file)
+            defaults.removePersistentDomain(forName: suite)
+            server.stop()
+        }
+
+        let incoming = URL(string: "http://127.0.0.1:\(port)/geometry-slow")!
+        model.showPreview(url: incoming)
+        let page = try XCTUnwrap(model.previewSession.webView)
+        let opener = try XCTUnwrap(page.window as? PreviewWindow)
+        XCTAssertTrue(opener.isOpening)
+        let openerFrame = opener.settledFrame
+        try await waitUntil { page.isLoading && opener.isOpening }
+        try await waitUntil { !opener.isOpening && model.previewSession.pageTitle == "Geometry destination" }
+        XCTAssertEqual(opener.frame, openerFrame)
+
+        _ = try await page.evaluateJavaScript("""
+            const link = document.createElement('a'); link.id = 'opening-link'; link.target = '_blank';
+            link.href = 'http://localhost:\(port)/geometry-slow'; link.textContent = 'Destination';
+            document.body.append(link); true;
+            """)
+        let click = page.convert(NSPoint(x: page.bounds.midX - 45, y: page.bounds.midY - 30), to: nil)
+        let coordinator = try XCTUnwrap(page.navigationDelegate as? WebPreview.Coordinator)
+        func recordClick() throws {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseUp, location: click, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: opener.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: 0))
+            coordinator.handlePointerEvent(event, in: page)
+        }
+        var firstLinkedFrame: NSRect?
+        let resize = NotificationCenter.default.publisher(for: NSWindow.didResizeNotification).sink { notification in
+            guard firstLinkedFrame == nil, let window = notification.object as? PreviewWindow,
+                  window !== opener, window.isOpening else { return }
+            firstLinkedFrame = window.frame
+        }
+        defer { resize.cancel() }
+        try recordClick()
+        _ = try await page.evaluateJavaScript("document.getElementById('opening-link').click(); true")
+        try await waitUntil {
+            guard let popup = coordinator.popupWindows.values.first, let window = popup.window as? PreviewWindow else { return false }
+            return window.isOpening && popup.webView.isLoading && popup.session.lastCommittedURL == nil
+        }
+        let popup = try XCTUnwrap(coordinator.popupWindows.values.first)
+        let linked = try XCTUnwrap(popup.window as? PreviewWindow)
+        let first = try XCTUnwrap(firstLinkedFrame)
+        let initial = PreviewWindowOpeningMotion(destination: linked.settledFrame).frame(at: 0)
+        XCTAssertEqual(first.midX, initial.midX, accuracy: 2)
+        XCTAssertEqual(first.midY, initial.midY, accuracy: 2)
+        XCTAssertEqual(first.width, initial.width, accuracy: 2)
+        let linkedFrame = linked.settledFrame
+        try await waitUntil { !linked.isOpening && !popup.webView.isLoading && popup.session.lastCommittedURL?.host == "localhost" }
+        XCTAssertEqual(linked.frame, linkedFrame)
+        XCTAssertEqual(server.pageRequests.filter { $0.hasPrefix("GET /geometry-slow ") }.count, 2)
+        XCTAssertEqual(model.previewSession.originalURL, incoming)
+
+        popup.close()
+        try await waitUntil { coordinator.popupWindows.isEmpty }
+        try recordClick()
+        _ = try await page.evaluateJavaScript("const attachment = document.getElementById('opening-link'); attachment.href = '/attachment'; attachment.click(); true")
+        try await waitUntil { downloads.items.first?.state == .finished && coordinator.popupWindows.isEmpty }
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "attachment payload")
+    }
+
+    func testExternalLinkFocusGoesDirectlyToTheNewPreview() async throws {
+        let server = try PopupHTTPFixture()
+        let port = try await server.start()
+        let suite = "ExternalWindowFocus.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let model = AppModel(defaults: defaults, discoverTargets: { [] })
+        model.setKeepsPreviewVisibleWhenInactive(true)
+        model.setOpensLinksInNewWindows(true)
+        let focus = IncomingLinkFocus()
+        defer {
+            focus.finish(for: NSApp)
+            model.closeAllWindows()
+            defaults.removePersistentDomain(forName: suite)
+            server.stop()
+        }
+
+        let original = URL(string: "http://127.0.0.1:\(port)/site")!
+        model.handleIncoming(urls: [original])
+        let oldWindow = try XCTUnwrap(model.previewSession.webView?.window)
+        try await waitUntil { NSApp.isActive && oldWindow.isKeyWindow }
+
+        focus.prepare(for: NSApp)
+        XCTAssertFalse(oldWindow.isKeyWindow)
+        var returnsToOld = 0
+        let observation = NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification, object: oldWindow)
+            .sink { _ in returnsToOld += 1 }
+        defer { observation.cancel() }
+
+        let destination = URL(string: "http://127.0.0.1:\(port)/geometry-slow")!
+        model.handleIncoming(urls: [destination])
+        focus.finish(for: NSApp)
+        let session = try XCTUnwrap(model.windowRegistry.activeSessions.first { $0.originalURL == destination })
+        let newWindow = try XCTUnwrap(session.webView?.window)
+        XCTAssertTrue(newWindow.isKeyWindow)
+        XCTAssertTrue(oldWindow.isVisible)
+        XCTAssertEqual(returnsToOld, 0)
+
+        focus.prepare(for: NSApp)
+        XCTAssertFalse(newWindow.isKeyWindow)
+        focus.restoreIfNoLinkArrives(for: NSApp)
+        try await waitUntil { newWindow.isKeyWindow }
+        XCTAssertEqual(returnsToOld, 0)
+    }
+
+    func testEscapeReturnsFocusToTheExternalSourceWithoutRaisingAnOlderPreview() async throws {
+        guard let source = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first else {
+            throw XCTSkip("An interactive Finder session is required for the app activation handoff")
+        }
+        let server = try PopupHTTPFixture()
+        let port = try await server.start()
+        let suite = "EscapeWindowFocus.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let model = AppModel(defaults: defaults, discoverTargets: { [] })
+        let originalForeground = NSWorkspace.shared.frontmostApplication
+        model.setKeepsPreviewVisibleWhenInactive(true)
+        model.setOpensLinksInNewWindows(true)
+        defer {
+            model.closeAllWindows()
+            defaults.removePersistentDomain(forName: suite)
+            server.stop()
+            if let originalForeground, !originalForeground.isTerminated {
+                _ = originalForeground.activate(options: [])
+            }
+        }
+
+        let original = URL(string: "http://127.0.0.1:\(port)/site")!
+        model.showPreview(url: original)
+        let older = try XCTUnwrap(model.previewSession.webView?.window)
+        try await waitUntil { NSApp.isActive && older.isKeyWindow }
+
+        let destination = URL(string: "http://127.0.0.1:\(port)/geometry-slow")!
+        model.handleIncoming(urls: [destination], returnFocusTo: source)
+        let session = try XCTUnwrap(model.windowRegistry.activeSessions.first { $0.originalURL == destination })
+        let external = try XCTUnwrap(session.webView?.window as? PreviewWindow)
+        XCTAssertEqual(external.escapeReturnApplication?.processIdentifier, source.processIdentifier)
+        XCTAssertNil((older as? PreviewWindow)?.escapeReturnApplication)
+        try await waitUntil { external.isKeyWindow }
+        var legacyKeyEvents = 0
+        let observation = NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification, object: older)
+            .sink { _ in legacyKeyEvents += 1 }
+        defer { observation.cancel() }
+
+        try sendAddressKey(to: external, code: 53, characters: "\u{1b}")
+        try await waitUntil { source.isActive && !external.isVisible }
+        XCTAssertTrue(older.isVisible)
+        XCTAssertEqual(legacyKeyEvents, 0)
+        XCTAssertEqual(model.windowRegistry.activeSessions.count, 1)
+    }
+
     func testEscapeClosesSiteWindowWithWebContentFocused() async throws {
         let server = try PopupHTTPFixture()
         let port = try await server.start()
@@ -2079,6 +2255,7 @@ final class WebPopupTests: XCTestCase {
         XCTAssertTrue(window.makeFirstResponder(popup.webView))
         try sendAddressKey(to: window, code: 53, characters: "\u{1b}")
 
+        try await waitUntil { !window.isVisible }
         XCTAssertFalse(window.isVisible)
         XCTAssertFalse(popup.session.isActive)
         XCTAssertTrue(openerWindow.isVisible)
@@ -2117,13 +2294,14 @@ final class WebPopupTests: XCTestCase {
             XCTAssertTrue(child.window!.isVisible, engine)
             XCTAssertFalse(child.isWaitingForFirstPage, engine)
             XCTAssertNil(child.session.lastCommittedURL, "No response was needed: " + engine)
-            XCTAssertEqual(child.window!.frame, saved, engine)
+            XCTAssertEqual(PreviewWindowAppearance.placementFrame(for: child.window!), saved, engine)
             child.session.onWindowURLResolved?(wrapper)
             child.session.onWindowURLCommitted?(wrapper)
-            XCTAssertEqual(child.window!.frame, saved, "Keep destination frame through intermediate document: " + engine)
+            XCTAssertEqual(PreviewWindowAppearance.placementFrame(for: child.window!), saved,
+                           "Keep destination frame through intermediate document: " + engine)
             child.session.onWindowURLResolved?(target)
             child.session.onWindowURLCommitted?(target)
-            XCTAssertEqual(child.window!.frame, saved, engine)
+            XCTAssertEqual(PreviewWindowAppearance.placementFrame(for: child.window!), saved, engine)
             XCTAssertEqual(child.session.originalURL, source)
             child.close()
         }
@@ -2132,7 +2310,7 @@ final class WebPopupTests: XCTestCase {
             let child = popup(for: target)
             XCTAssertTrue(child.window!.isVisible, origin.absoluteString)
             XCTAssertFalse(child.isWaitingForFirstPage)
-            XCTAssertEqual(child.window!.frame, saved)
+            XCTAssertEqual(PreviewWindowAppearance.placementFrame(for: child.window!), saved)
             XCTAssertEqual(child.session.originalURL, origin)
             child.close()
         }
@@ -2144,7 +2322,7 @@ final class WebPopupTests: XCTestCase {
         XCTAssertTrue(pending.isWaitingForFirstPage)
         pending.session.onWindowURLResolved?(target)
         XCTAssertTrue(pending.window!.isVisible)
-        XCTAssertEqual(pending.window!.frame, saved)
+        XCTAssertEqual(PreviewWindowAppearance.placementFrame(for: pending.window!), saved)
         pending.close()
         let finished = popup(for: opaque)
         finished.session.onWindowURLResolved?(opaque)
@@ -2185,11 +2363,12 @@ final class WebPopupTests: XCTestCase {
         XCTAssertTrue(popup.window!.isVisible, "Show immediately, without waiting for Google or loading the target")
         XCTAssertFalse(popup.isWaitingForFirstPage)
         XCTAssertNil(popup.session.lastCommittedURL, "No document has loaded yet")
-        XCTAssertEqual(popup.window!.frame, saved)
+        XCTAssertEqual(PreviewWindowAppearance.placementFrame(for: popup.window!), saved)
         XCTAssertEqual(popup.session.originalURL, source)
         popup.session.onWindowURLResolved?(target)
         popup.session.onWindowURLCommitted?(target)
-        XCTAssertEqual(popup.window!.frame, saved, "The actual response must not resize the already-correct window")
+        XCTAssertEqual(PreviewWindowAppearance.placementFrame(for: popup.window!), saved,
+                       "The response must keep the selected destination frame")
         popup.close()
         let unknown = makePopup()
         unknown.present(initialURL: URL(string: "https://www.google.com/url?url=https://unknown.example/")!)
@@ -2219,9 +2398,10 @@ final class WebPopupTests: XCTestCase {
 
         model.showPreview(url: incoming)
         let page = try XCTUnwrap(model.previewSession.webView)
-        let window = try XCTUnwrap(page.window)
+        let window = try XCTUnwrap(page.window as? PreviewWindow)
         XCTAssertTrue(window.isVisible)
-        XCTAssertEqual(window.frame, incomingFrame)
+        XCTAssertEqual(window.settledFrame, incomingFrame)
+        try await waitUntil { !window.isOpening }
         let firstViewport = page.bounds.size
         var visibleFrames: [NSRect] = []
         let resizing = NotificationCenter.default.publisher(for: NSWindow.didResizeNotification, object: window).sink { _ in
@@ -2234,10 +2414,11 @@ final class WebPopupTests: XCTestCase {
         XCTAssertEqual(page.bounds.size, firstViewport)
         XCTAssertEqual(model.previewSession.originalURL, incoming)
         window.performClose(nil)
+        try await waitUntil { !window.isVisible }
         XCTAssertEqual(model.savedWindowFrame(for: destination), destinationFrame)
 
         model.showPreview(url: destination)
-        XCTAssertEqual(model.previewSession.webView?.window?.frame, destinationFrame)
+        XCTAssertEqual((model.previewSession.webView?.window as? PreviewWindow)?.settledFrame, destinationFrame)
     }
 
     func testSameSiteWindowsCascadeAndOnlyTheFirstWindowSavesItsFrame() async throws {
@@ -2258,35 +2439,36 @@ final class WebPopupTests: XCTestCase {
         let firstURL = URL(string: "http://127.0.0.1:\(port)/site")!
         model.windowGeometry.save(base, for: firstURL)
 
-        func open(_ url: URL) throws -> NSWindow {
+        func open(_ url: URL) throws -> PreviewWindow {
             model.showPreview(url: url)
             let session = try XCTUnwrap(model.windowRegistry.activeSessions.first { $0.originalURL == url })
-            return try XCTUnwrap(session.webView?.window)
+            return try XCTUnwrap(session.webView?.window as? PreviewWindow)
         }
 
         let first = try open(firstURL)
-        XCTAssertEqual(first.frame, base)
+        XCTAssertEqual(first.settledFrame, base)
         try await waitUntil { model.previewSession.pageTitle == "Original site" }
         let second = try open(URL(string: firstURL.absoluteString + "#second")!)
         let secondFrame = base.offsetBy(dx: 24, dy: -24)
-        XCTAssertEqual(second.frame, secondFrame)
+        XCTAssertEqual(second.settledFrame, secondFrame)
 
         let page = try XCTUnwrap(model.previewSession.webView)
         _ = try await page.evaluateJavaScript("window.open('/geometry-slow', 'same-site-cascade');true")
         try await waitUntil {
             model.windowRegistry.webWindows(openedBy: model.previewSession.windowID).values.first?.window?.isVisible == true
         }
-        let popup = try XCTUnwrap(model.windowRegistry.webWindows(openedBy: model.previewSession.windowID).values.first?.window)
+        let popup = try XCTUnwrap(model.windowRegistry.webWindows(openedBy: model.previewSession.windowID).values.first?.window as? PreviewWindow)
         let popupFrame = base.offsetBy(dx: 48, dy: -48)
-        XCTAssertEqual(popup.frame, popupFrame)
+        XCTAssertEqual(popup.settledFrame, popupFrame)
 
         second.performClose(nil)
+        try await waitUntil { !second.isVisible }
         let replacement = try open(URL(string: firstURL.absoluteString + "#replacement")!)
-        XCTAssertEqual(replacement.frame, secondFrame)
+        XCTAssertEqual(replacement.settledFrame, secondFrame)
         let movedReplacement = secondFrame.offsetBy(dx: 24, dy: 64)
         replacement.setFrame(movedReplacement, display: true)
         XCTAssertEqual(first.frame, base)
-        XCTAssertEqual(popup.frame, popupFrame)
+        XCTAssertEqual(popup.settledFrame, popupFrame)
         XCTAssertEqual(model.savedWindowFrame(for: firstURL), base)
 
         var movedFirst = base.offsetBy(dx: -32, dy: 48)
@@ -2294,14 +2476,15 @@ final class WebPopupTests: XCTestCase {
         first.setFrame(movedFirst, display: true)
         try await waitUntil { model.savedWindowFrame(for: firstURL) == movedFirst }
         XCTAssertEqual(replacement.frame, movedReplacement)
-        XCTAssertEqual(popup.frame, popupFrame)
+        XCTAssertEqual(popup.settledFrame, popupFrame)
 
         first.performClose(nil)
+        try await waitUntil { !first.isVisible }
         let next = try open(URL(string: firstURL.absoluteString + "#after-first-closed")!)
-        XCTAssertEqual(next.frame, movedFirst)
+        XCTAssertEqual(next.settledFrame, movedFirst)
         model.closeAllWindows()
         XCTAssertEqual(model.savedWindowFrame(for: firstURL), movedFirst)
-        XCTAssertEqual(try open(firstURL).frame, movedFirst)
+        XCTAssertEqual(try open(firstURL).settledFrame, movedFirst)
     }
 
     func testSiteWindowsUseFinalSavedFrameFromTheirFirstVisibleMomentIncludingRedirectsAndFailures() async throws {
@@ -2329,11 +2512,11 @@ final class WebPopupTests: XCTestCase {
         var firstVisibleFrames: [Int: NSRect] = [:]
         var visibleResizes: [Int: [NSRect]] = [:]
         let visibility = NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification).sink { note in
-            guard let window = note.object as? NSWindow, firstVisibleFrames[window.windowNumber] == nil else { return }
-            firstVisibleFrames[window.windowNumber] = window.frame
+            guard let window = note.object as? PreviewWindow, firstVisibleFrames[window.windowNumber] == nil else { return }
+            firstVisibleFrames[window.windowNumber] = window.settledFrame
         }
         let resizing = NotificationCenter.default.publisher(for: NSWindow.didResizeNotification).sink { note in
-            guard let window = note.object as? NSWindow, window.isVisible else { return }
+            guard let window = note.object as? PreviewWindow, window.isVisible, !window.isOpening else { return }
             visibleResizes[window.windowNumber, default: []].append(window.frame)
         }
         defer { visibility.cancel(); resizing.cancel() }
@@ -2341,14 +2524,15 @@ final class WebPopupTests: XCTestCase {
             _ = try await parent.evaluateJavaScript("window.open('\(address)','first-frame-\(index)','width=200,height=200');true")
             try await waitUntil { model.windowRegistry.webWindows(openedBy: model.previewSession.windowID).count == 1 }
             let popup = try XCTUnwrap(model.windowRegistry.webWindows(openedBy: model.previewSession.windowID).values.first)
-            let window = try XCTUnwrap(popup.window)
+            let window = try XCTUnwrap(popup.window as? PreviewWindow)
             XCTAssertTrue(popup.isWaitingForFirstPage)
             XCTAssertFalse(window.isVisible, "Do not paint a provisional frame while the destination response is pending")
             model.windowRegistry.activate(popup.session.windowID)
             XCTAssertFalse(window.isVisible, "Sidebar activation must not bypass preparation")
-            try await waitUntil { popup.session.pageTitle == "Geometry destination" && !popup.session.isLoading && window.isVisible }
+            try await waitUntil { popup.session.pageTitle == "Geometry destination" && !popup.session.isLoading
+                && window.isVisible && !window.isOpening }
             let first = try XCTUnwrap(firstVisibleFrames[window.windowNumber])
-            XCTAssertEqual(first, finalFrame, "The first onscreen frame must already belong to the final host")
+            XCTAssertEqual(first, finalFrame, "The animation must target the final host from the start")
             XCTAssertEqual(window.frame, finalFrame)
             XCTAssertTrue((visibleResizes[window.windowNumber] ?? []).allSatisfy { $0 == finalFrame },
                           "No default or intermediate-host size may be visible")
@@ -2364,7 +2548,8 @@ final class WebPopupTests: XCTestCase {
             } == true
         }
         let failure = try XCTUnwrap(model.windowRegistry.webWindows(openedBy: model.previewSession.windowID).values.first)
-        XCTAssertEqual(failure.window?.frame, finalFrame, "An unreachable site must still reveal its error window")
+        XCTAssertEqual((failure.window as? PreviewWindow)?.settledFrame, finalFrame,
+                       "An unreachable site must still reveal its error window")
         failure.close()
         try await waitUntil { model.windowRegistry.webWindows(openedBy: model.previewSession.windowID).isEmpty }
         // Closing an as-yet-hidden window must cancel it without resurrecting it later.
@@ -2403,7 +2588,8 @@ final class WebPopupTests: XCTestCase {
                                                         width: 740, height: 510), to: screen.visibleFrame)
         model.windowGeometry.save(saved, for: destination)
         _ = try await parent.evaluateJavaScript("window.child.location='http://localhost:\(port)/destination';true")
-        try await waitUntil { popup.session.currentURL?.host == "localhost" && !popup.session.isLoading }
+        try await waitUntil { popup.session.currentURL?.host == "localhost" && !popup.session.isLoading
+            && (window as? PreviewWindow)?.isOpening == false }
         XCTAssertEqual(window.frame.origin.x, saved.origin.x, accuracy: 1)
         XCTAssertEqual(window.frame.origin.y, saved.origin.y, accuracy: 1)
         XCTAssertEqual(window.frame.width, saved.width, accuracy: 1)
@@ -3629,9 +3815,91 @@ final class WebPopupTests: XCTestCase {
             context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
         XCTAssertTrue(closeButton.acceptsFirstMouse(for: click))
         XCTAssertFalse(closeButton.mouseDownCanMoveWindow)
+        let originalFrame = originalWindow.frame
+        let originalViewport = page.bounds.size
         XCTAssertTrue(closeButton.accessibilityPerformPress())
+        let key = PreviewWindowClosingMotion.animationKey
+        let layer = try XCTUnwrap(content.layer)
+        let animation = try XCTUnwrap(layer.animation(forKey: key) as? CAAnimationGroup)
+        let reducedMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        XCTAssertEqual(animation.duration, reducedMotion ? 0.10 : 0.17)
+        let animations = animation.animations?.compactMap { $0 as? CAKeyframeAnimation } ?? []
+        let transform = animations.first { $0.keyPath == "transform" }
+        let blur = animations.first { $0.keyPath == PreviewWindowClosingMotion.blurRadiusKeyPath }
+        if reducedMotion {
+            XCTAssertNil(transform)
+            XCTAssertNil(blur)
+        } else {
+            let blur = try XCTUnwrap(blur)
+            let radii = try XCTUnwrap(blur.values as? [NSNumber])
+            XCTAssertEqual(blur.duration, animation.duration)
+            XCTAssertEqual(radii.prefix(2).map(\.doubleValue), [0, 0])
+            XCTAssertGreaterThan(try XCTUnwrap(blur.keyTimes?[1]).doubleValue, 0.5)
+            XCTAssertGreaterThan(try XCTUnwrap(radii.last).doubleValue, 0)
+            let keyframes = try XCTUnwrap(transform?.values as? [NSValue])
+            let lastFrame = try XCTUnwrap(keyframes.last).caTransform3DValue
+            let windowContent = content.convert(content.bounds, to: nil)
+            let upperLeftInWindow = NSPoint(x: windowContent.minX, y: windowContent.maxY)
+            let target = content.convertToLayer(content.convert(upperLeftInWindow, from: nil))
+            XCTAssertEqual(lastFrame.m11, 0.025, accuracy: 0.001)
+            XCTAssertEqual(lastFrame.m22, 0.045, accuracy: 0.001)
+
+            // Evaluate the keyframes in a copy of the actual layer geometry.
+            // Checking a local translation alone misses a flipped hosting layer.
+            let parent = try XCTUnwrap(layer.superlayer)
+            let parentCopy = CALayer()
+            parentCopy.bounds = parent.bounds
+            parentCopy.isGeometryFlipped = parent.isGeometryFlipped
+            parentCopy.sublayerTransform = parent.sublayerTransform
+            let layerCopy = CALayer()
+            layerCopy.bounds = layer.bounds
+            layerCopy.position = layer.position
+            layerCopy.anchorPoint = layer.anchorPoint
+            layerCopy.isGeometryFlipped = layer.isGeometryFlipped
+            parentCopy.addSublayer(layerCopy)
+            let pinnedCorner = layer.convert(target, to: parent)
+            for keyframe in keyframes {
+                layerCopy.transform = keyframe.caTransform3DValue
+                let corner = layerCopy.convert(target, to: parentCopy)
+                XCTAssertEqual(corner.x, pinnedCorner.x, accuracy: 0.5)
+                XCTAssertEqual(corner.y, pinnedCorner.y, accuracy: 0.5)
+            }
+        }
+        XCTAssertTrue(originalWindow.isVisible)
+        XCTAssertEqual(originalWindow.frame, originalFrame)
+        XCTAssertEqual(page.bounds.size, originalViewport)
+        try await waitUntil { !originalWindow.isVisible }
         XCTAssertFalse(originalWindow.isVisible)
         XCTAssertTrue(popupWindow.isVisible, "Closing the background preview must not close the key window")
+    }
+
+    func testNewLinkCancelsPendingCloseWhenReusingThePreview() async throws {
+        let server = try PopupHTTPFixture()
+        let port = try await server.start()
+        let suite = "ReusingClosingPreview.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let model = AppModel(defaults: defaults, discoverTargets: { [] })
+        defer { model.closeAllWindows(); defaults.removePersistentDomain(forName: suite); server.stop() }
+
+        model.showPreview(url: URL(string: "http://127.0.0.1:\(port)/site")!)
+        let window = try XCTUnwrap(model.previewSession.webView?.window as? PreviewWindow)
+        try await waitUntil { window.isVisible && !window.isOpening }
+        let content = try XCTUnwrap(window.contentView)
+        let originalFilterCount = content.contentFilters.count
+        window.performClose(nil)
+        XCTAssertTrue(window.ignoresMouseEvents)
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            XCTAssertEqual(content.contentFilters.count, originalFilterCount + 1)
+        }
+        let next = URL(string: "http://127.0.0.1:\(port)/destination")!
+        model.showPreview(url: next)
+        XCTAssertFalse(window.ignoresMouseEvents)
+        XCTAssertEqual(content.contentFilters.count, originalFilterCount)
+        XCTAssertNil(window.contentView?.layer?.animation(forKey: PreviewWindowClosingMotion.animationKey))
+        try await waitUntil { model.previewSession.pageTitle == "Destination" }
+        try await Task.sleep(for: .milliseconds(220))
+        XCTAssertTrue(window.isVisible)
+        XCTAssertTrue(model.previewSession.webView?.window === window)
     }
 
     func testSidebarHoverKeepsTheLivePreviewKeyUntilTheSidebarIsOpenedExplicitly() async throws {

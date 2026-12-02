@@ -58,8 +58,8 @@ struct WebPreview: NSViewRepresentable {
         webView.allowsBackForwardNavigationGestures = true
         context.coordinator.startObserving(webView)
         session.attach(webView, startsNavigation: false)
-        // SwiftUI creates this view during layout. Give AppKit a turn to attach
-        // it and present the native window before WebKit starts navigation.
+        // Start after SwiftUI attaches the view, while the opening animation
+        // is running. Navigation does not depend on animation completion.
         DispatchQueue.main.async { [weak session, weak webView] in
             guard let webView else { return }
             session?.startPendingNavigation(in: webView)
@@ -89,6 +89,7 @@ struct WebPreview: NSViewRepresentable {
             return session.windowRegistry.webWindows(openedBy: session.windowID)
         }
         var onWebViewClose: (() -> Void)?
+        var onNavigationBecameDownload: (() -> Void)?
         // Test seams keep real WebKit file selection and policy callbacks while
         // choosing temporary files without sending them to an external service.
         var makeFileUploadPanel: () -> NSOpenPanel = { NSOpenPanel() }
@@ -101,6 +102,7 @@ struct WebPreview: NSViewRepresentable {
         private var cursorWindowObservers: [NSObjectProtocol] = []
         private weak var cursorOwner: NSWindow?
         private var isHoverRefreshScheduled = false
+        private var lastWebClickTimestamp: TimeInterval?
 
         /// Native hosting/field-editor cursor rectangles can cover WKWebView.
         /// WebKit refuses CSS cursor updates while AppKit owns such a rectangle.
@@ -310,9 +312,19 @@ struct WebPreview: NSViewRepresentable {
 
         func handlePointerEvent(_ event: NSEvent, in view: WKWebView) {
             switch event.type {
-            case .mouseMoved, .mouseEntered, .mouseExited, .cursorUpdate, .scrollWheel,
-                 .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp:
+            case .keyDown:
+                lastWebClickTimestamp = nil
+            case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp:
+                if event.window === view.window,
+                   pageReceivesPointer(view, at: event.locationInWindow) {
+                    lastWebClickTimestamp = event.timestamp
+                } else {
+                    lastWebClickTimestamp = nil
+                }
                 if event.type == .leftMouseDown { dismissTranslationControls(for: event, in: view) }
+                updateCursorOwnership(in: view, at: event.locationInWindow)
+            case .mouseMoved, .mouseEntered, .mouseExited, .cursorUpdate, .scrollWheel,
+                 .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
                 if event.type == .mouseExited {
                     refreshPointerState(in: view)
                 } else {
@@ -406,8 +418,13 @@ struct WebPreview: NSViewRepresentable {
             // A new browsing context is an independent window, just as a browser
             // creates a tab. WebKit loads the supplied request exactly once.
             guard popupWindows.count < 8 else { return nil }
+            let click = lastWebClickTimestamp
+            lastWebClickTimestamp = nil
+            let justClicked = click.map { (0..<1).contains(ProcessInfo.processInfo.systemUptime - $0) } ?? false
+            let opensDirectLink = justClicked && navigationAction.navigationType == .linkActivated
+                && navigationAction.request.httpMethod == "GET" && !navigationAction.shouldPerformDownload
             return createPopup(configuration: configuration, parent: session, features: windowFeatures,
-                               initialURL: navigationAction.request.url).webView
+                               initialURL: navigationAction.request.url, opensDirectLink: opensDirectLink).webView
         }
 
         static func canCreatePopup(for url: URL?) -> Bool {
@@ -420,11 +437,11 @@ struct WebPreview: NSViewRepresentable {
 
         @discardableResult
         private func createPopup(configuration: WKWebViewConfiguration, parent: PreviewSession, features: WKWindowFeatures,
-                                 initialURL: URL?) -> WebPopupWindowController {
+                                 initialURL: URL?, opensDirectLink: Bool) -> WebPopupWindowController {
             let popup = parent.makePopup?(configuration, parent, features)
                 ?? WebPopupWindowController(configuration: configuration, parent: parent, features: features)
             parent.windowRegistry.retain(popup)
-            popup.present(initialURL: initialURL)
+            popup.present(initialURL: initialURL, opensDirectLink: opensDirectLink)
             return popup
         }
 
@@ -618,7 +635,10 @@ struct WebPreview: NSViewRepresentable {
         private func adopt(_ download: WKDownload, in view: WKWebView, updatesNavigation: Bool = true) {
             guard let session, session.webView === view, !session.isWelcome else { download.cancel(nil); return }
             session.windowRegistry.downloads.adopt(download, from: session)
-            if updatesNavigation { session.navigationBecameDownload(in: view) }
+            if updatesNavigation {
+                session.navigationBecameDownload(in: view)
+                onNavigationBecameDownload?()
+            }
         }
 
         func synchronize(_ webView: WKWebView) {

@@ -13,6 +13,7 @@ final class WebPopupWindowController: NSWindowController, NSWindowDelegate {
     private var observations = Set<AnyCancellable>()
     private var geometry: WebsiteWindowGeometry!
     private var defaultFrame: NSRect = .zero
+    private var showedBeforeResponse = false
     private(set) var isWaitingForFirstPage = false
     private let openerURL: URL?
     let openerID: UUID
@@ -54,16 +55,24 @@ final class WebPopupWindowController: NSWindowController, NSWindowDelegate {
             guard let self else { return }
             self.geometry.committed(url)
             // Also covers documents restored without a navigation response.
-            if URLPolicy.canPreview(url) { self.showPreparedWindow(for: url) }
+            if URLPolicy.canPreview(url) {
+                self.showedBeforeResponse = false
+                self.showPreparedWindow(for: url)
+            }
         }
         session.$pageFailure.compactMap { $0 }.sink { [weak self] failure in
             // Published emits before assignment; let the failure UI update first.
             DispatchQueue.main.async {
                 guard let self, self.session.pageFailure == failure else { return }
+                self.showedBeforeResponse = false
                 self.showPreparedWindow(for: failure.url, allowsRedirectDocument: true)
             }
         }.store(in: &observations)
         coordinator.onWebViewClose = { [weak self] in self?.close() }
+        coordinator.onNavigationBecameDownload = { [weak self] in
+            guard let self, self.showedBeforeResponse, self.session.lastCommittedURL == nil else { return }
+            self.close()
+        }
         webView.navigationDelegate = coordinator
         webView.uiDelegate = coordinator
         webView.allowsBackForwardNavigationGestures = true
@@ -92,13 +101,13 @@ final class WebPopupWindowController: NSWindowController, NSWindowDelegate {
         // only WebKit's opener/configuration, not a native window attachment.
         let openerWindow = parent.webView?.window
         PreviewWindowAppearance.place(panel, on: openerWindow?.screen ?? PreviewWindowAppearance.screenAtPointer,
-                                      after: openerWindow?.frame)
+                                      after: openerWindow.map(PreviewWindowAppearance.placementFrame))
         defaultFrame = panel.frame
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    func present(initialURL: URL? = nil) {
+    func present(initialURL: URL? = nil, opensDirectLink: Bool = false) {
         guard let window, session.isActive else { return }
         // Seed a familiar direct link immediately, while the window is hidden.
         // The response below can still resolve it to a different final host.
@@ -109,31 +118,43 @@ final class WebPopupWindowController: NSWindowController, NSWindowDelegate {
         if restored, let destination = initialURL.flatMap({ WindowGeometryService.searchResultDestination(in: $0, from: openerURL) }) {
             // A familiar search result is explicit in the link. Show its saved
             // frame without a network wait, keeping the actual request untouched.
+            showedBeforeResponse = true
             showPreparedWindow(for: destination)
+        } else if opensDirectLink, let initialURL, URLPolicy.canPreview(initialURL),
+                  !WindowGeometryService.isSearchRedirect(initialURL) {
+            // WebKit starts the original request after the UI delegate returns.
+            showedBeforeResponse = true
+            showPreparedWindow(for: initialURL)
         } else if let url = session.lastCommittedURL, URLPolicy.canPreview(url) { showPreparedWindow(for: url) }
         else if let failure = session.pageFailure { showPreparedWindow(for: failure.url) }
     }
 
     private func showPreparedWindow(for url: URL?, allowsRedirectDocument: Bool = false) {
-        guard isWaitingForFirstPage, session.isActive, let window else { return }
+        guard isWaitingForFirstPage, session.isActive, let window = window as? PreviewWindow else { return }
         if !allowsRedirectDocument, let url, WindowGeometryService.isSearchRedirect(url) { return }
-        // Restore before ordering the native window: neither the default frame nor
-        // an intermediate redirect host is ever painted at the wrong size.
+        // Choose the destination frame before ordering the native window.
         let restored = geometry.begin(at: url)
         if !restored { window.setFrame(defaultFrame, display: false) }
         geometry.placeForPresentation(restored: restored)
         isWaitingForFirstPage = false
         window.contentView?.layoutSubtreeIfNeeded()
-        (window as? PreviewWindow)?.prepareWebContentForFocus()
-        window.makeKeyAndOrderFront(nil)
+        window.prepareWebContentForFocus()
+        window.showOpening()
     }
 
     func windowDidMove(_ notification: Notification) { geometry.save() }
     func windowDidResize(_ notification: Notification) { geometry.save() }
+    func windowWillStartLiveResize(_ notification: Notification) {
+        (window as? PreviewWindow)?.finishOpening()
+    }
+    func windowWillMove(_ notification: Notification) {
+        (window as? PreviewWindow)?.finishOpening()
+    }
 
     func windowWillClose(_ notification: Notification) {
         guard let panel = notification.object as? PreviewWindow else { return }
         isWaitingForFirstPage = false
+        panel.finishOpening()
         geometry.save()
         session.windowRegistry.unregister(session.windowID)
         session.endSession()

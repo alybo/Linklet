@@ -23,6 +23,7 @@ final class BrowserWindowRegistry: ObservableObject {
     @Published private(set) var closedWindows: [ClosedWindow] = []
     @Published private(set) var windows: [BrowserWindowInfo] = []
     private(set) var lastActiveWindowID: UUID?
+    weak var pendingFocusWindow: NSWindow?
     let downloads: DownloadManager
 
     init(downloads: DownloadManager? = nil) { self.downloads = downloads ?? DownloadManager() }
@@ -55,9 +56,10 @@ final class BrowserWindowRegistry: ObservableObject {
     var hasVisibleWindows: Bool { entries.values.contains { $0.window?.isVisible == true } }
     func lastVisibleFrame(on screen: NSScreen?) -> NSRect? {
         order.reversed().compactMap { id -> NSRect? in
-            guard let window = entries[id]?.window, window.isVisible,
-                  screen == nil || window.screen?.frame == screen?.frame else { return nil }
-            return window.frame
+            guard let window = entries[id]?.window, window.isVisible else { return nil }
+            let frame = PreviewWindowAppearance.placementFrame(for: window)
+            guard screen?.frame.contains(NSPoint(x: frame.midX, y: frame.midY)) != false else { return nil }
+            return frame
         }.first
     }
 
@@ -125,7 +127,10 @@ final class BrowserWindowRegistry: ObservableObject {
     }
 
     func close(_ id: UUID) {
-        entries[id]?.window?.performClose(nil)
+        guard let window = entries[id]?.window else { return }
+        // Sidebar closes and browser handoffs complete synchronously for their focus callbacks.
+        if let preview = window as? PreviewWindow { preview.performImmediateClose() }
+        else { window.performClose(nil) }
     }
 
     func closeFromSidebar(_ id: UUID) {

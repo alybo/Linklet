@@ -336,7 +336,7 @@ final class AppModel: ObservableObject {
         searchWindowController.present()
     }
 
-    func handleIncoming(urls: [URL]) {
+    func handleIncoming(urls: [URL], returnFocusTo source: NSRunningApplication? = nil) {
         let destinations = urls.lazy.compactMap { url -> URL? in
             if let query = SearchRequest.query(from: url) { return self.searchSettings.engine.searchURL(for: query) }
             return URLPolicy.canPreview(url) ? url : nil
@@ -345,23 +345,23 @@ final class AppModel: ObservableObject {
             statusMessage = L("Linklet received no previewable web links.")
             return
         }
-        showPreview(url: first)
+        showPreview(url: first, returnFocusTo: source)
         if opensLinksInNewWindows {
-            for url in destinations.dropFirst() { showPreviewInNewWindow(url: url) }
+            for url in destinations.dropFirst() { showPreviewInNewWindow(url: url, returnFocusTo: source) }
         }
     }
 
-    func showPreview(url: URL, restoring position: PagePosition? = nil) {
+    func showPreview(url: URL, restoring position: PagePosition? = nil, returnFocusTo source: NSRunningApplication? = nil) {
         guard URLPolicy.canPreview(url) else { return }
         prepareForWebPreview()
         // A first link opens immediately with temporary data; persistence remains opt-in.
         if !siteData.hasChosenMode { siteData.markModeChosen() }
         if opensLinksInNewWindows, hasVisiblePreviewWindow {
-            showPreviewInNewWindow(url: url, restoring: position)
+            showPreviewInNewWindow(url: url, restoring: position, returnFocusTo: source)
             return
         }
         previewSession.endSession(resetTemporaryData: false)
-        previewWindowController.show(url: url, restoring: position)
+        previewWindowController.show(url: url, restoring: position, returnFocusTo: source)
     }
 
     func showRecentLink(_ link: RecentLink) {
@@ -670,7 +670,8 @@ final class AppModel: ObservableObject {
         windowRegistry.hasVisibleWindows
     }
 
-    private func showPreviewInNewWindow(url: URL, restoring position: PagePosition? = nil) {
+    private func showPreviewInNewWindow(url: URL, restoring position: PagePosition? = nil,
+                                        returnFocusTo source: NSRunningApplication? = nil) {
         let referenceFrame = windowRegistry.lastVisibleFrame(on: PreviewWindowAppearance.screenAtPointer)
         let child = AppModel(
             defaults: defaults,
@@ -699,7 +700,7 @@ final class AppModel: ObservableObject {
         childPreviewModels.append(child)
         // This destination shares the registry with already visible pages. Present
         // it directly instead of routing it through the new-window decision again.
-        child.previewWindowController.show(url: url, restoring: position)
+        child.previewWindowController.show(url: url, restoring: position, returnFocusTo: source)
     }
 
     private func closeAllPreviewWindows() {

@@ -251,14 +251,15 @@ final class WebsiteWindowGeometry {
         guard let window, siteKey != nil else { return }
         let peers = relatedWindows
         let owner = peers.first { $0.ownsSiteFrame }
-        let preferred = restored ? window.frame : owner?.window?.frame ?? window.frame
+        let current = PreviewWindowAppearance.placementFrame(for: window)
+        let preferred = restored ? current : (owner?.window).map(PreviewWindowAppearance.placementFrame) ?? current
         guard let screen = Self.screen(containing: preferred) ?? window.screen ?? NSScreen.main else { return }
         let visible = screen.visibleFrame
         let base = WindowGeometryService.clamped(preferred, to: visible)
         let occupied = peers.compactMap { peer -> NSRect? in
-            guard let window = peer.window, window.isVisible, !window.isMiniaturized,
-                  window.frame.intersects(visible) else { return nil }
-            return window.frame
+            guard let window = peer.window, window.isVisible, !window.isMiniaturized else { return nil }
+            let frame = PreviewWindowAppearance.placementFrame(for: window)
+            return frame.intersects(visible) ? frame : nil
         }
         let frame = WindowGeometryService.cascadedFrame(from: base, avoiding: occupied, in: visible)
         // A displaced window never gains ownership just because another one closes.
@@ -277,7 +278,7 @@ final class WebsiteWindowGeometry {
         if window.isVisible {
             // Keep the frame the user is looking at. A redirect must not
             // replace the destination's saved frame just by closing the window.
-            inheritedFrame = window.frame
+            inheritedFrame = PreviewWindowAppearance.placementFrame(for: window)
         } else {
             _ = restore()
         }
@@ -285,7 +286,8 @@ final class WebsiteWindowGeometry {
 
     func save() {
         guard !isApplying, registry == nil || ownsSiteFrame,
-              let window, window.isVisible, let url, window.frame != inheritedFrame else { return }
+              let window, window.isVisible, (window as? PreviewWindow)?.isOpening != true,
+              let url, window.frame != inheritedFrame else { return }
         inheritedFrame = nil
         service.save(window.frame, for: url)
     }
