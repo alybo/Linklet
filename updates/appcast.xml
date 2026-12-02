@@ -6,6 +6,14 @@
         <description>Official Linklet releases for macOS.</description>
         <language>en</language>
         <item>
+            <title>2.2</title>
+            <pubDate>Wed, 02 Dec 2026 20:13:09 +0100</pubDate>
+            <sparkle:version>88</sparkle:version>
+            <sparkle:shortVersionString>2.2</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <enclosure url="https://github.com/alybo/Linklet/releases/download/v2.2/Linklet-2.2.dmg" length="6770065" type="application/octet-stream" sparkle:edSignature="ApgF1JWrU2FYGskA5lHkW98m7eb0ATlkGQ6OJ+ZE/mSTcrdjRuK1MV0WVMQfdPrGTpkuF0tVkhh33EM84svIDw=="/>
+        </item>
+        <item>
             <title>2.0</title>
             <pubDate>Tue, 24 Nov 2026 08:25:34 +0100</pubDate>
             <sparkle:version>64</sparkle:version>
@@ -20,14 +28,6 @@
             <sparkle:shortVersionString>1.9</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
             <enclosure url="https://github.com/alybo/Linklet/releases/download/v1.9/Linklet-1.9.dmg" length="6426255" type="application/octet-stream" sparkle:edSignature="zCTqpHuD7dqu/EFfo0GiDvHJ8fr/UCV3sjMtAfFRu8afgf++DZ9wnnM6Fxta2ubje2gs3GCwFA0t0UQKv435Bw=="/>
-        </item>
-        <item>
-            <title>1.8</title>
-            <pubDate>Thu, 19 Nov 2026 21:08:38 +0100</pubDate>
-            <sparkle:version>48</sparkle:version>
-            <sparkle:shortVersionString>1.8</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/alybo/Linklet/releases/download/v1.8/Linklet-1.8.dmg" length="6411278" type="application/octet-stream" sparkle:edSignature="ed6OmgK3SWbR1vgG28fVhz4ViBYsB7DA4YhDEsg1SfQ9AUCA3pO2oRHwT+xnf43CusUXHYkQzlDeC2y4/b2zCQ=="/>
         </item>
     </channel>
 </rss>
